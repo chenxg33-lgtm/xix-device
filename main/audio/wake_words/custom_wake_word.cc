@@ -4,10 +4,13 @@
 #include "assets.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <esp_mn_iface.h>
 #include <esp_mn_models.h>
 #include <esp_mn_speech_commands.h>
 #include <cJSON.h>
+#include <algorithm>
+#include <cstdlib>
 
 #define TAG "CustomWakeWord"
 
@@ -171,6 +174,24 @@ void CustomWakeWord::FeedMono(const int16_t* data, size_t samples) {
     FeedSamples(data, samples, true);
 }
 
+void CustomWakeWord::NormalizeLevel(int16_t* data, int samples) {
+    constexpr int kTargetPeak = 12000;
+    constexpr int kMaxGain = 8;
+    int peak = 0;
+    for (int i = 0; i < samples; i++) {
+        peak = std::max(peak, std::abs(static_cast<int>(data[i])));
+    }
+    window_peak_ = std::max(window_peak_, peak);
+    stats_peak_ = std::max(stats_peak_, peak);
+    // Rises at once and falls slowly (about 2 s), so the gain stays steady within a phrase.
+    input_peak_ = std::max(peak, input_peak_ - input_peak_ / 64);
+    const float gain =
+        std::clamp(static_cast<float>(kTargetPeak) / std::max(input_peak_, 1), 1.0f, static_cast<float>(kMaxGain));
+    for (int i = 0; i < samples; i++) {
+        data[i] = static_cast<int16_t>(data[i] * gain);
+    }
+}
+
 void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono) {
     if (multinet_model_data_ == nullptr || data == nullptr || samples == 0) {
         return;
@@ -197,7 +218,22 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
         wake_word_audio_cache_.Store(input_buffer_.data(), chunksize);
 #endif
 
+        NormalizeLevel(input_buffer_.data(), chunksize);
+        const int64_t detect_start_us = esp_timer_get_time();
         esp_mn_state_t mn_state = multinet_->detect(multinet_model_data_, input_buffer_.data());
+        const int64_t now_us = esp_timer_get_time();
+        detect_total_us_ += now_us - detect_start_us;
+        detect_max_us_ = std::max(detect_max_us_, now_us - detect_start_us);
+        ++stats_chunks_;
+        if (now_us - stats_since_us_ >= 5 * 1000 * 1000) {
+            ESP_LOGI(TAG, "diag: chunks=%d x %d samples in %d ms, peak=%d gain_peak=%d, detect avg=%d max=%d us, state=%d",
+                     stats_chunks_, chunksize, static_cast<int>((now_us - stats_since_us_) / 1000), stats_peak_,
+                     input_peak_, static_cast<int>(detect_total_us_ / stats_chunks_),
+                     static_cast<int>(detect_max_us_), static_cast<int>(mn_state));
+            stats_since_us_ = now_us;
+            detect_total_us_ = detect_max_us_ = 0;
+            stats_chunks_ = stats_peak_ = 0;
+        }
         
         if (mn_state == ESP_MN_STATE_DETECTED) {
             esp_mn_results_t *mn_result = multinet_->get_results(multinet_model_data_);
@@ -216,8 +252,15 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
                 }
             }
             multinet_->clean(multinet_model_data_);
+            window_peak_ = 0;
         } else if (mn_state == ESP_MN_STATE_TIMEOUT) {
-            ESP_LOGD(TAG, "Command word detection timeout, cleaning state");
+            // Tells "did not hear" from "heard but did not match" when tuning the threshold.
+            if (window_peak_ >= 800) {
+                const esp_mn_results_t* heard = multinet_->get_results(multinet_model_data_);
+                ESP_LOGI(TAG, "No wake word in window, input peak %d, heard=\"%s\" num=%d prob=%f", window_peak_,
+                         heard->string, heard->num, heard->num > 0 ? heard->prob[0] : 0.0f);
+            }
+            window_peak_ = 0;
             multinet_->clean(multinet_model_data_);
         }
         
