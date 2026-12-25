@@ -78,6 +78,10 @@ private:
     std::vector<int16_t> lead_in_;
     float noise_level_ = 0;
     int quiet_chunks_ = 0;
+    static constexpr int kKeepWindowChunks = 94;  // about 3 s
+    static constexpr int kNameChunks = 63;        // about 2 s
+    int window_chunks_ = 0;       // since matching last started afresh
+    int chunks_since_start_ = 0;  // since speech last started
 
     bool SpeechStarts(const int16_t* data, int samples);
     void NormalizeLevel(int16_t* data, int samples);

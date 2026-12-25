@@ -243,7 +243,8 @@ private:
     uint8_t lit_brightness_ = 75;
     int screen_off_s_ = 30;  // 0: never
     bool talking_ = false;
-    // The conversation started on a dark panel, which goes dark again right after it.
+    // The conversation started on a dark panel or on the clock, and the panel goes dark again right
+    // after it.
     bool called_dark_ = false;
     bool sleep_ = false;
     int64_t sleep_us_ = 0;

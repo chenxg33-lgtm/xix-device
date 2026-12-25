@@ -54,8 +54,9 @@ constexpr int64_t kMaxListenUs = 30LL * 1000 * 1000;
 constexpr int64_t kMaxFollowUpUs = 15LL * 1000 * 1000;
 // Choices for how long the panel stays lit after the last touch or conversation. 0: always.
 constexpr int kScreenOffSeconds[] = {15, 30, 60, 120, 300, 0};
-// After a conversation that started on a dark panel. The backlight then fades for up to 0.5 s.
-constexpr int64_t kCalledOffUs = 800 * 1000;
+// After a conversation that started on a dark panel or on the clock. The backlight then fades for
+// up to 0.5 s.
+constexpr int64_t kCalledOffUs = 100 * 1000;
 // How long to wait for a last word before closing the conversation that turned the panel off.
 constexpr int64_t kLastWordUs = 3 * 1000 * 1000;
 constexpr size_t kMaxBody = 8 * 1024;
@@ -636,8 +637,9 @@ bool DeskDisplay::UpdateScreenPower(int64_t now) {
     if (talking != talking_) {
         talking_ = talking;
         if (talking) {
-            // Called again before the panel went dark counts as called in the dark.
-            called_dark_ = called_dark_ || dark_;
+            // Only a page that was opened by hand is worth going back to. A panel that is set to
+            // stay lit shows the clock.
+            called_dark_ = called_dark_ || dark_ || (page_ == 0 && screen_off_s_ > 0);
             sleep_ = false;
         } else {
             // Back to the page the conversation started on, for as long as after a touch.
@@ -677,6 +679,7 @@ bool DeskDisplay::UpdateScreenPower(int64_t now) {
         backlight->SetBrightness(0);
     } else if (!dark && dark_) {
         dark_ = false;
+        ESP_LOGI(TAG, "Lit by %s", touch_down_ ? "touch" : talking ? "conversation" : "other");
         last_frame_us_ = 0;
         backlight->SetBrightness(std::max(lit_brightness_, kMinBrightness));
     }
