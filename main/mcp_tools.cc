@@ -182,8 +182,8 @@ void McpServer::AddCommonTools() {
     auto backlight = board.GetBacklight();
     if (backlight) {
 #ifdef CONFIG_USE_DESK_DISPLAY
-        // The desk display turns itself off; a stored 0 would only look broken.
-        constexpr int kMinBrightness = 5;
+        // The desk display turns itself off; a dim panel only looks broken.
+        constexpr int kMinBrightness = 30;
 #else
         constexpr int kMinBrightness = 0;
 #endif

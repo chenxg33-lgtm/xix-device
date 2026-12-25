@@ -70,6 +70,17 @@ private:
     std::mutex wake_word_mutex_;
     std::condition_variable wake_word_cv_;
 
+    // Recent input peak, used to bring quiet speech up to the level MultiNet expects.
+    int input_peak_ = 0;
+
+    // The last blocks before the current one, already normalized.
+    static constexpr int kLeadInChunks = 8;  // about 0.25 s
+    std::vector<int16_t> lead_in_;
+    float noise_level_ = 0;
+    int quiet_chunks_ = 0;
+
+    bool SpeechStarts(const int16_t* data, int samples);
+    void NormalizeLevel(int16_t* data, int samples);
     void FeedSamples(const int16_t* data, size_t samples, bool mono);
     void ParseWakenetModelConfig();
 };
