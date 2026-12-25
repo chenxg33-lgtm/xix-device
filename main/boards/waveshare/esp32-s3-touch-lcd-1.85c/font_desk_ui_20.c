@@ -11,11 +11,11 @@
 #include "lvgl.h"
 #endif
 
-#ifndef N
-#define N 1
+#ifndef FONT_DESK_UI_20
+#define FONT_DESK_UI_20 1
 #endif
 
-#if N
+#if FONT_DESK_UI_20
 
 /*-----------------
  *    BITMAPS
@@ -3608,9 +3608,9 @@ static lv_font_fmt_txt_dsc_t font_dsc = {
 
 /*Initialize a public general font descriptor*/
 #if LVGL_VERSION_MAJOR >= 8
-const lv_font_t n = {
+const lv_font_t font_desk_ui_20 = {
 #else
-lv_font_t n = {
+lv_font_t font_desk_ui_20 = {
 #endif
     .get_glyph_dsc = lv_font_get_glyph_dsc_fmt_txt,    /*Function pointer to get glyph's data*/
     .get_glyph_bitmap = lv_font_get_bitmap_fmt_txt,    /*Function pointer to get glyph's bitmap*/
@@ -3632,5 +3632,5 @@ lv_font_t n = {
 
 
 
-#endif /*#if N*/
+#endif /*#if FONT_DESK_UI_20*/
 
