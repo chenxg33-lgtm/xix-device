@@ -1,6 +1,7 @@
 #include "desk_display.h"
 
 #include "application.h"
+#include "audio_codec.h"
 #include "board.h"
 #include "cjson_utils.h"
 #include "lvgl_theme.h"
@@ -8,12 +9,14 @@
 #include "settings.h"
 #include "system_info.h"
 
-#include <cJSON.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <cJSON.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -23,14 +26,10 @@
 LV_FONT_DECLARE(font_desk_clock_84);
 
 namespace {
-constexpr uint32_t kBackground = 0x0B0D11;
-constexpr uint32_t kTrack = 0x232831;
 constexpr uint32_t kText = 0xF2F4F7;
 constexpr uint32_t kMuted = 0x8D95A3;
-constexpr uint32_t kBlue = 0x7FA2FF;
 constexpr uint32_t kAmber = 0xF0B04A;
 constexpr uint32_t kRed = 0xF07B6E;
-constexpr uint32_t kGreen = 0x5CC48B;
 
 constexpr int kPollSeconds = 30;
 constexpr int64_t kStaleUs = 5LL * 60 * 1000 * 1000;
@@ -40,6 +39,47 @@ constexpr size_t kMaxBody = 8 * 1024;
 constexpr uint8_t kTouchAddress = 0x15;  // CST816
 constexpr int kSwipePixels = 50;
 constexpr int kTapPixels = 25;
+constexpr int64_t kLongPressUs = 700 * 1000;
+constexpr int kPixelsPerVolumeStep = 3;
+
+constexpr int kTaskTop = 98;
+constexpr int kTaskPitch = 56;
+
+// The sphere needs a smooth rate; the resting ring moves slowly enough for a lower one, which
+// leaves the CPU to the wake word engine.
+constexpr int64_t kTalkFrameUs = 40 * 1000;
+constexpr int64_t kRestFrameUs = 90 * 1000;
+
+// A caption shows about two lines at a time and advances at speaking pace.
+constexpr int kCaptionUnits = 42;  // one unit is half a CJK character
+constexpr int64_t kCaptionUnitUs = 110 * 1000;
+
+// Latest block loudness and its time, index 0 microphone, 1 speaker.
+std::atomic<uint32_t> g_audio_mean[2];
+std::atomic<uint32_t> g_audio_ms[2];
+
+std::vector<std::string> SplitCaption(const std::string& text) {
+    std::vector<std::string> parts;
+    std::string part;
+    int units = 0;
+    for (size_t i = 0; i < text.size();) {
+        const uint8_t lead = text[i];
+        const size_t length = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+        const int width = length >= 3 ? 2 : 1;
+        if (units + width > kCaptionUnits) {
+            parts.push_back(std::move(part));
+            part.clear();
+            units = 0;
+        }
+        part.append(text, i, length);
+        units += width;
+        i += length;
+    }
+    if (!part.empty()) {
+        parts.push_back(std::move(part));
+    }
+    return parts;
+}
 
 void SetText(lv_obj_t* label, const std::string& text) {
     if (strcmp(lv_label_get_text(label), text.c_str()) != 0) {
@@ -79,104 +119,100 @@ DeskDisplay::DeskDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handl
     : SpiLcdDisplay(panel_io, panel, width, height, offset_x, offset_y, mirror_x, mirror_y,
                     swap_xy) {}
 
-lv_obj_t* DeskDisplay::MakeLayer(lv_obj_t* parent) {
+void DeskDisplay::FeedAudio(bool playback, const int16_t* data, int samples) {
+    if (samples <= 0) {
+        return;
+    }
+    uint32_t sum = 0;
+    int count = 0;
+    for (int i = 0; i < samples; i += 4) {
+        sum += std::abs(static_cast<int>(data[i]));
+        ++count;
+    }
+    g_audio_mean[playback].store(sum / count, std::memory_order_relaxed);
+    g_audio_ms[playback].store(static_cast<uint32_t>(esp_timer_get_time() / 1000),
+                               std::memory_order_relaxed);
+}
+
+// Self-calibrating: tracks the noise floor and the recent peak, so neither the microphone gain
+// nor the voice's mastering level has to be known.
+float DeskDisplay::ReadLevel(bool playback) {
+    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    if (now_ms - g_audio_ms[playback].load(std::memory_order_relaxed) > 200) {
+        return 0;
+    }
+    const float mean = static_cast<float>(g_audio_mean[playback].load(std::memory_order_relaxed));
+    float& floor = level_floor_[playback];
+    float& peak = level_peak_[playback];
+    floor += (mean - floor) * (mean < floor ? 0.3f : 0.004f);
+    peak = std::max({mean, peak * 0.99f, floor * 4.0f, 250.0f});
+    const float level = (mean - floor * 1.6f) / (peak - floor * 1.6f);
+    return std::sqrt(std::clamp(level, 0.0f, 1.0f));
+}
+
+lv_obj_t* DeskDisplay::MakeLayer(lv_obj_t* parent, bool opaque) {
     auto layer = lv_obj_create(parent);
     lv_obj_set_size(layer, width_, height_);
     lv_obj_set_pos(layer, 0, 0);
     lv_obj_set_style_radius(layer, 0, 0);
     lv_obj_set_style_border_width(layer, 0, 0);
     lv_obj_set_style_pad_all(layer, 0, 0);
-    lv_obj_set_style_bg_color(layer, lv_color_hex(kBackground), 0);
-    lv_obj_set_style_bg_opa(layer, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(layer, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(layer, opaque ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
     lv_obj_set_scrollbar_mode(layer, LV_SCROLLBAR_MODE_OFF);
     lv_obj_remove_flag(layer, LV_OBJ_FLAG_SCROLLABLE);
     return layer;
 }
 
-lv_obj_t* DeskDisplay::MakeLabel(lv_obj_t* parent, int width, int y, uint32_t color) {
+lv_obj_t* DeskDisplay::MakeLabel(lv_obj_t* parent, int width, int height, int y, uint32_t color) {
     auto label = lv_label_create(parent);
     lv_label_set_text(label, "");
     lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(label, width);
-    // LONG_DOT only truncates to one line when the height is fixed.
-    lv_obj_set_height(label, 28);
+    // LONG_DOT only truncates when the height is fixed.
+    lv_obj_set_size(label, width, height);
     lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_line_space(label, 6, 0);
     SetColor(label, color);
     lv_obj_align(label, LV_ALIGN_TOP_MID, 0, y);
     return label;
 }
 
-void DeskDisplay::BuildClockPage() {
-    auto page = pages_[0];
-    seconds_arc_ = lv_arc_create(page);
-    lv_obj_set_size(seconds_arc_, width_ - 12, height_ - 12);
-    lv_obj_center(seconds_arc_);
-    lv_arc_set_rotation(seconds_arc_, 270);
-    lv_arc_set_bg_angles(seconds_arc_, 0, 360);
-    lv_arc_set_range(seconds_arc_, 0, 60);
-    lv_arc_set_value(seconds_arc_, 0);
-    lv_obj_remove_style(seconds_arc_, nullptr, LV_PART_KNOB);
-    lv_obj_remove_flag(seconds_arc_, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_arc_width(seconds_arc_, 5, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(seconds_arc_, 5, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(seconds_arc_, lv_color_hex(kTrack), LV_PART_MAIN);
-    lv_obj_set_style_arc_color(seconds_arc_, lv_color_hex(kBlue), LV_PART_INDICATOR);
+void DeskDisplay::BuildPages() {
+    for (auto& page : pages_) {
+        page = MakeLayer(root_, false);
+    }
 
-    date_ = MakeLabel(page, 220, 56, kMuted);
+    auto page = pages_[static_cast<int>(Page::kClock)];
     clock_ = lv_label_create(page);
     lv_label_set_text(clock_, "--:--");
     lv_obj_set_style_text_font(clock_, &font_desk_clock_84, 0);
     SetColor(clock_, kText);
-    lv_obj_align(clock_, LV_ALIGN_TOP_MID, 0, 92);
+    lv_obj_align(clock_, LV_ALIGN_TOP_MID, 0, 118);
+    clock_line_ = MakeLabel(page, 220, 28, 222, kMuted);
 
-    count_waiting_ = MakeLabel(page, 92, 198, kAmber);
-    lv_obj_align(count_waiting_, LV_ALIGN_TOP_MID, -88, 198);
-    count_doing_ = MakeLabel(page, 92, 198, kBlue);
-    count_stuck_ = MakeLabel(page, 92, 198, kRed);
-    lv_obj_align(count_stuck_, LV_ALIGN_TOP_MID, 88, 198);
-    next_ = MakeLabel(page, 250, 246, kText);
-    link_ = MakeLabel(page, 160, 288, kMuted);
-}
-
-void DeskDisplay::BuildTasksPage() {
-    auto page = pages_[1];
-    tasks_title_ = MakeLabel(page, 200, 42, kMuted);
+    page = pages_[static_cast<int>(Page::kTasks)];
     for (int i = 0; i < kTaskRows; ++i) {
-        task_rows_[i] = MakeLabel(page, 280, 98 + i * 50, kText);
+        const int top = kTaskTop + i * kTaskPitch;
+        auto dot = lv_obj_create(page);
+        lv_obj_set_size(dot, 8, 8);
+        lv_obj_set_pos(dot, 54, top + 10);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_width(dot, 0, 0);
+        lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+        task_dots_[i] = dot;
+        task_rows_[i] = MakeLabel(page, 232, 28, top, kText);
+        lv_obj_set_style_text_align(task_rows_[i], LV_TEXT_ALIGN_LEFT, 0);
+        lv_obj_align(task_rows_[i], LV_ALIGN_TOP_LEFT, 76, top);
     }
-    tasks_empty_ = MakeLabel(page, 260, 150, kMuted);
-}
+    tasks_empty_ = MakeLabel(page, 240, 28, 166, kMuted);
 
-void DeskDisplay::BuildProjectPage() {
-    auto page = pages_[2];
-    project_title_ = MakeLabel(page, 200, 42, kMuted);
-    project_name_ = MakeLabel(page, 280, 92, kText);
-    project_bar_ = lv_bar_create(page);
-    lv_obj_set_size(project_bar_, 220, 8);
-    lv_obj_align(project_bar_, LV_ALIGN_TOP_MID, 0, 140);
-    lv_obj_set_style_bg_color(project_bar_, lv_color_hex(kTrack), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(project_bar_, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(project_bar_, lv_color_hex(kBlue), LV_PART_INDICATOR);
-    project_count_ = MakeLabel(page, 260, 166, kText);
-    project_waiting_ = MakeLabel(page, 280, 208, kAmber);
-    project_doing_ = MakeLabel(page, 250, 248, kMuted);
-}
+    page = pages_[static_cast<int>(Page::kProject)];
+    project_name_ = MakeLabel(page, 250, 28, 144, kText);
+    project_line_ = MakeLabel(page, 230, 28, 186, kMuted);
 
-void DeskDisplay::BuildTalkPage() {
-    talk_ring_ = lv_obj_create(talk_);
-    lv_obj_set_size(talk_ring_, width_ - 8, height_ - 8);
-    lv_obj_center(talk_ring_);
-    lv_obj_set_style_radius(talk_ring_, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(talk_ring_, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(talk_ring_, 7, 0);
-    lv_obj_remove_flag(talk_ring_, LV_OBJ_FLAG_SCROLLABLE);
-
-    talk_status_ = MakeLabel(talk_, 180, 36, kMuted);
-    talk_user_ = MakeLabel(talk_, 250, 74, kMuted);
-    talk_text_ = MakeLabel(talk_, 284, 112, kText);
-    lv_obj_set_height(talk_text_, 160);
-    lv_obj_set_style_text_line_space(talk_text_, 6, 0);
-    talk_hint_ = MakeLabel(talk_, 160, 292, kMuted);
+    caption_ = MakeLabel(root_, 236, 58, 266, kText);
+    notice_ = MakeLabel(root_, 264, 200, 88, kText);
+    volume_ = MakeLabel(root_, 160, 28, 166, kText);
 }
 
 void DeskDisplay::SetupUI() {
@@ -186,17 +222,25 @@ void DeskDisplay::SetupUI() {
     SpiLcdDisplay::SetupUI();
     {
         DisplayLockGuard lock(this);
-        root_ = MakeLayer(lv_screen_active());
-        for (auto& page : pages_) {
-            page = MakeLayer(root_);
+        root_ = MakeLayer(lv_screen_active(), true);
+        auto pixels = static_cast<uint16_t*>(heap_caps_calloc(width_ * height_, sizeof(uint16_t),
+                                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (pixels != nullptr) {
+            canvas_ = lv_canvas_create(root_);
+            lv_canvas_set_buffer(canvas_, pixels, width_, height_, LV_COLOR_FORMAT_RGB565);
+            lv_obj_set_pos(canvas_, 0, 0);
+            orb_ = std::make_unique<ParticleOrb>(pixels, width_);
+        } else {
+            ESP_LOGE(TAG, "No memory for the particle scene");
         }
-        talk_ = MakeLayer(root_);
-        BuildClockPage();
-        BuildTasksPage();
-        BuildProjectPage();
-        BuildTalkPage();
+        BuildPages();
         RenderData();
         Refresh();
+        lv_timer_create(
+            [](lv_timer_t* timer) {
+                static_cast<DeskDisplay*>(lv_timer_get_user_data(timer))->Animate();
+            },
+            20, this);
     }
     // HTTP plus JSON parsing needs a real stack; the UI only sees finished results.
     if (xTaskCreate(FetchTask, "desk_fetch", 6144, this, 2, nullptr) != pdPASS) {
@@ -204,40 +248,114 @@ void DeskDisplay::SetupUI() {
     }
 }
 
+// Runs in the LVGL task, which already holds the display lock.
+void DeskDisplay::Animate() {
+    const int64_t now = esp_timer_get_time();
+    const auto state = Application::GetInstance().GetDeviceState();
+    const bool resting = state == kDeviceStateIdle || !system_text_.empty();
+    const bool lively = !resting || now < volume_until_us_ || now - page_changed_us_ < 1500 * 1000;
+    if (now - last_frame_us_ < (lively ? kTalkFrameUs : kRestFrameUs)) {
+        return;
+    }
+    const float dt = last_frame_us_ == 0 ? 0.04f : (now - last_frame_us_) / 1e6f;
+    last_frame_us_ = now;
+    RenderCaption();
+    if (volume_until_us_ != 0 && now >= volume_until_us_) {
+        volume_until_us_ = 0;
+        Refresh();
+    }
+    if (orb_ == nullptr || lv_obj_has_flag(root_, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+
+    auto mode = ParticleOrb::Mode::kThinking;
+    float level = 0;
+    if (resting) {
+        mode = ParticleOrb::Mode::kRing;
+    } else if (state == kDeviceStateSpeaking) {
+        mode = ParticleOrb::Mode::kSpeaking;
+        level = ReadLevel(true);
+    } else if (state == kDeviceStateListening && !thinking_) {
+        mode = ParticleOrb::Mode::kListening;
+        level = ReadLevel(false);
+    }
+    float fill = -1;
+    if (volume_until_us_ != 0) {
+        fill = volume_value_ / 100.0f;
+    } else if (page_ == static_cast<int>(Page::kProject) && !data_.projects.empty()) {
+        const auto& project = data_.projects[project_index_];
+        fill = project.total > 0 ? std::min(1.0f, project.done / float(project.total)) : 0.0f;
+    }
+    orb_->SetMode(mode);
+    orb_->SetLevel(level);
+    orb_->SetRingFill(fill);
+    orb_->Step(dt);
+    lv_obj_invalidate(canvas_);
+}
+
 // Must be called with the display lock held.
 void DeskDisplay::Refresh() {
     if (root_ == nullptr) {
         return;
     }
-    auto state = Application::GetInstance().GetDeviceState();
-    // Errors and Wi-Fi setup instructions arrive as system messages and must stay readable.
-    const bool talking = state != kDeviceStateIdle || system_message_;
-    SetHidden(talk_, !talking);
-    for (int i = 0; i < kPageCount; ++i) {
-        SetHidden(pages_[i], talking || i != page_);
+    auto& app = Application::GetInstance();
+    const auto state = app.GetDeviceState();
+    if (state == kDeviceStateIdle) {
+        thinking_ = false;
+        end_requested_ = false;
+    } else if (state == kDeviceStateSpeaking) {
+        thinking_ = false;
+    } else if (state == kDeviceStateListening && end_requested_) {
+        // The long press interrupted the answer first; now the channel can be closed.
+        end_requested_ = false;
+        app.ToggleChatState();
     }
-    if (talking) {
-        uint32_t color = kTrack;
-        const char* hint = "";
-        if (state == kDeviceStateListening) {
-            color = kBlue;
-        } else if (state == kDeviceStateSpeaking) {
-            color = kGreen;
-            hint = touch_ != nullptr ? "点屏幕打断" : "";
-        } else if (state == kDeviceStateConnecting) {
-            color = kAmber;
-        }
-        lv_obj_set_style_border_color(talk_ring_, lv_color_hex(color), 0);
-        SetText(talk_hint_, hint);
-    } else {
+
+    // Errors and Wi-Fi setup instructions arrive as system messages and must stay readable.
+    const bool notice = !system_text_.empty();
+    const bool volume = volume_until_us_ != 0;
+    const bool idle = state == kDeviceStateIdle;
+    for (int i = 0; i < kPageCount; ++i) {
+        SetHidden(pages_[i], !idle || notice || volume || i != page_);
+    }
+    SetHidden(notice_, !notice);
+    SetText(notice_, system_text_);
+    SetHidden(volume_, !volume || notice);
+    SetHidden(caption_, idle || notice);
+    if (idle) {
         RenderClock();
     }
+}
+
+void DeskDisplay::SetCaption(const std::string& text, bool from_user) {
+    caption_parts_ = SplitCaption(text);
+    caption_start_us_ = esp_timer_get_time();
+    SetColor(caption_, from_user ? kMuted : kText);
+    RenderCaption();
+}
+
+void DeskDisplay::RenderCaption() {
+    if (caption_ == nullptr) {
+        return;
+    }
+    if (caption_parts_.empty()) {
+        // The sphere already tells listening from speaking; only name the unusual states.
+        const auto state = Application::GetInstance().GetDeviceState();
+        const bool plain = state == kDeviceStateIdle || state == kDeviceStateListening ||
+                           state == kDeviceStateSpeaking || state == kDeviceStateConnecting;
+        SetText(caption_, plain ? "" : status_);
+        return;
+    }
+    const int64_t elapsed = esp_timer_get_time() - caption_start_us_;
+    const size_t index = static_cast<size_t>(elapsed / (kCaptionUnits * kCaptionUnitUs));
+    SetText(caption_, caption_parts_[std::min(index, caption_parts_.size() - 1)]);
 }
 
 void DeskDisplay::RenderClock() {
     time_t now = time(nullptr);
     struct tm tm_now;
     localtime_r(&now, &tm_now);
+    std::string line;
     if (tm_now.tm_year >= 2025 - 1900) {
         static const char* const kWeekdays[] = {"周日", "周一", "周二", "周三",
                                                 "周四", "周五", "周六"};
@@ -246,115 +364,100 @@ void DeskDisplay::RenderClock() {
         SetText(clock_, text);
         snprintf(text, sizeof(text), "%d月%d日 %s", tm_now.tm_mon + 1, tm_now.tm_mday,
                  kWeekdays[tm_now.tm_wday % 7]);
-        SetText(date_, text);
-        lv_arc_set_value(seconds_arc_, tm_now.tm_sec);
+        line = text;
     }
 
+    // One line only: what needs attention, otherwise the date.
     const int64_t now_us = esp_timer_get_time();
-    const bool stale = !data_.valid || now_us - last_ok_us_ > kStaleUs;
-    SetText(link_, stale ? "Iris 未连上" : "Iris");
-    SetColor(link_, stale ? kAmber : kMuted);
+    uint32_t color = kMuted;
+    if (!data_.valid || now_us - last_ok_us_ > kStaleUs) {
+        line = "Iris 未连上";
+    } else if (data_.waiting > 0) {
+        line = std::to_string(data_.waiting) + " 件等你";
+        color = kAmber;
+    }
+    SetText(clock_line_, line);
+    SetColor(clock_line_, color);
 
     // Go back to the clock after a while so the desk view is predictable.
     if (page_ != 0 && now_us - page_changed_us_ > kReturnToClockUs) {
         page_ = 0;
+        project_index_ = 0;
         Refresh();
     }
 }
 
 void DeskDisplay::RenderData() {
-    if (!data_.valid) {
-        SetText(next_, "");
-        SetText(tasks_title_, "待办");
-        SetText(tasks_empty_, "还没有数据");
-        SetText(project_title_, "项目进度");
-        SetText(project_name_, "还没有数据");
-        SetHidden(project_bar_, true);
-        return;
-    }
-    SetText(count_waiting_, "等你 " + std::to_string(data_.waiting));
-    SetText(count_doing_, "在做 " + std::to_string(data_.doing));
-    SetText(count_stuck_, "卡住 " + std::to_string(data_.stuck));
-    SetColor(count_stuck_, data_.stuck > 0 ? kRed : kMuted);
-    SetText(next_, data_.next.empty() ? "没有等你的事" : "下一件：" + data_.next);
-
-    SetText(tasks_title_, "等你处理 " + std::to_string(data_.waiting));
     for (int i = 0; i < kTaskRows; ++i) {
         const bool present = i < static_cast<int>(data_.tasks.size());
         SetHidden(task_rows_[i], !present);
+        SetHidden(task_dots_[i], !present);
         if (present) {
             const auto& task = data_.tasks[i];
-            SetText(task_rows_[i], std::to_string(i + 1) + ". " + task.title);
-            SetColor(task_rows_[i], task.state == "stuck" ? kRed : kText);
+            SetText(task_rows_[i], task.title);
+            lv_obj_set_style_bg_color(task_dots_[i],
+                                      lv_color_hex(task.state == "stuck"         ? kRed
+                                                   : task.state == "in_progress" ? kMuted
+                                                                                 : kAmber),
+                                      0);
         }
     }
-    SetText(tasks_empty_, data_.tasks.empty() ? "没有等你的事" : "");
+    const char* empty = data_.valid ? "没有等你的事" : "还没有数据";
+    SetText(tasks_empty_, data_.tasks.empty() ? empty : "");
 
-    const int count = static_cast<int>(data_.projects.size());
-    SetHidden(project_bar_, count == 0);
-    if (count == 0) {
-        SetText(project_title_, "项目进度");
-        SetText(project_name_, "没有进行中的项目");
-        SetText(project_count_, "");
-        SetText(project_waiting_, "");
-        SetText(project_doing_, "");
+    if (data_.projects.empty()) {
+        project_index_ = 0;
+        SetText(project_name_, data_.valid ? "没有进行中的项目" : "还没有数据");
+        SetText(project_line_, "");
         return;
     }
-    project_index_ = std::clamp(project_index_, 0, count - 1);
+    project_index_ = std::clamp(project_index_, 0, static_cast<int>(data_.projects.size()) - 1);
     const auto& project = data_.projects[project_index_];
-    SetText(project_title_, "项目 " + std::to_string(project_index_ + 1) + "/" +
-                                std::to_string(count));
     SetText(project_name_, project.name);
-    lv_bar_set_range(project_bar_, 0, std::max(1, project.total));
-    lv_bar_set_value(project_bar_, std::min(project.done, std::max(1, project.total)),
-                     LV_ANIM_OFF);
-    SetText(project_count_,
-            std::to_string(project.done) + " / " + std::to_string(project.total) + " 完成");
-    SetText(project_waiting_, project.waiting.empty() ? "" : "等你：" + project.waiting);
-    SetText(project_doing_, project.doing);
+    std::string line;
+    if (project.total > 0) {
+        line = std::to_string(project.done) + "/" + std::to_string(project.total);
+    }
+    if (project.waiting > 0) {
+        line += (line.empty() ? "" : "   ") + std::to_string(project.waiting) + " 件等你";
+    } else if (project.doing > 0) {
+        line += (line.empty() ? "" : "   ") + std::to_string(project.doing) + " 件在做";
+    }
+    SetText(project_line_, line);
+    SetColor(project_line_, project.waiting > 0 ? kAmber : kMuted);
 }
 
 void DeskDisplay::SetStatus(const char* status) {
     SpiLcdDisplay::SetStatus(status);
     DisplayLockGuard lock(this);
-    if (talk_status_ != nullptr) {
-        SetText(talk_status_, status);
-        Refresh();
-    }
-}
-
-void DeskDisplay::ShowNotification(const char* notification, int duration_ms) {
-    SpiLcdDisplay::ShowNotification(notification, duration_ms);
-    DisplayLockGuard lock(this);
-    if (talk_status_ != nullptr) {
-        SetText(talk_status_, notification);
-    }
+    status_ = status != nullptr ? status : "";
+    Refresh();
 }
 
 void DeskDisplay::SetChatMessage(const char* role, const char* content) {
     SpiLcdDisplay::SetChatMessage(role, content);
     DisplayLockGuard lock(this);
-    if (talk_text_ == nullptr) {
+    if (root_ == nullptr) {
         return;
     }
     const std::string text = content != nullptr ? content : "";
-    if (strcmp(role, "user") == 0) {
-        SetText(talk_user_, text);
-        SetText(talk_text_, "");
+    if (strcmp(role, "system") == 0) {
+        system_text_ = text;
     } else {
-        SetText(talk_text_, text);
+        const bool from_user = strcmp(role, "user") == 0;
+        // Between the end of the question and the first spoken word.
+        thinking_ = from_user && !text.empty();
+        system_text_.clear();
+        SetCaption(text, from_user);
     }
-    system_message_ = strcmp(role, "system") == 0 && !text.empty();
     Refresh();
 }
 
 void DeskDisplay::RemoveChatMessage(const char* role, const char* content) {
     SpiLcdDisplay::RemoveChatMessage(role, content);
     DisplayLockGuard lock(this);
-    if (talk_text_ != nullptr && content != nullptr &&
-        strcmp(lv_label_get_text(talk_text_), content) == 0) {
-        SetText(talk_text_, "");
-        system_message_ = false;
+    if (root_ != nullptr && content != nullptr && system_text_ == content) {
+        system_text_.clear();
         Refresh();
     }
 }
@@ -362,18 +465,15 @@ void DeskDisplay::RemoveChatMessage(const char* role, const char* content) {
 void DeskDisplay::ClearChatMessages() {
     SpiLcdDisplay::ClearChatMessages();
     DisplayLockGuard lock(this);
-    if (talk_text_ != nullptr) {
-        SetText(talk_user_, "");
-        SetText(talk_text_, "");
-        system_message_ = false;
+    if (root_ != nullptr) {
+        system_text_.clear();
+        SetCaption("", false);
         Refresh();
     }
 }
 
 // The desk layout has no face; accept emotions so callers do not report failures.
-bool DeskDisplay::SetEmotion(const char* emotion) {
-    return emotion != nullptr;
-}
+bool DeskDisplay::SetEmotion(const char* emotion) { return emotion != nullptr; }
 
 void DeskDisplay::SetTheme(Theme* theme) {
     // The base class rebinds the screen font, which the desk layer inherits.
@@ -397,15 +497,16 @@ void DeskDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
 
 void DeskDisplay::OnSwipe(int direction) {
     DisplayLockGuard lock(this);
-    if (root_ == nullptr || !lv_obj_has_flag(talk_, LV_OBJ_FLAG_HIDDEN)) {
+    if (root_ == nullptr || Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
         return;
     }
     page_changed_us_ = esp_timer_get_time();
+    const int project_page = static_cast<int>(Page::kProject);
     const int projects = static_cast<int>(data_.projects.size());
     // Projects are stepped through one by one before leaving their page.
-    if (page_ == 2 && direction > 0 && project_index_ + 1 < projects) {
+    if (page_ == project_page && direction > 0 && project_index_ + 1 < projects) {
         ++project_index_;
-    } else if (page_ == 2 && direction < 0 && project_index_ > 0) {
+    } else if (page_ == project_page && direction < 0 && project_index_ > 0) {
         --project_index_;
     } else {
         page_ = (page_ + direction + kPageCount) % kPageCount;
@@ -415,9 +516,52 @@ void DeskDisplay::OnSwipe(int direction) {
     Refresh();
 }
 
-void DeskDisplay::OnTap() {
-    // Starts a conversation when idle, interrupts while the assistant is speaking.
-    Application::GetInstance().ToggleChatState();
+void DeskDisplay::OnTap(int y) {
+    auto& app = Application::GetInstance();
+    std::string question;
+    {
+        DisplayLockGuard lock(this);
+        if (app.GetDeviceState() == kDeviceStateIdle && system_text_.empty()) {
+            const int row = (y - kTaskTop + (kTaskPitch - 28) / 2) / kTaskPitch;
+            if (page_ == static_cast<int>(Page::kTasks) && y >= kTaskTop - 14 &&
+                row < static_cast<int>(data_.tasks.size())) {
+                question = "说说这件事：" + data_.tasks[row].title;
+            } else if (page_ == static_cast<int>(Page::kProject) && !data_.projects.empty()) {
+                question = "说说这个项目的进展：" + data_.projects[project_index_].name;
+            }
+        }
+    }
+    if (question.empty()) {
+        // Starts a conversation when idle, interrupts while the assistant is speaking.
+        app.ToggleChatState();
+    } else {
+        // Sent to the server as if it had been said aloud.
+        app.WakeWordInvoke(question);
+    }
+}
+
+void DeskDisplay::OnLongPress() {
+    auto& app = Application::GetInstance();
+    const auto state = app.GetDeviceState();
+    if (state == kDeviceStateSpeaking) {
+        DisplayLockGuard lock(this);
+        end_requested_ = true;
+        app.ToggleChatState();
+    } else if (state == kDeviceStateListening) {
+        app.ToggleChatState();
+    }
+}
+
+void DeskDisplay::OnVolumeDrag(int volume, bool done) {
+    if (done) {
+        // Saved once per gesture: every call writes to NVS.
+        Board::GetInstance().GetAudioCodec()->SetOutputVolume(volume);
+    }
+    DisplayLockGuard lock(this);
+    volume_value_ = volume;
+    volume_until_us_ = esp_timer_get_time() + 1200 * 1000;
+    SetText(volume_, "音量 " + std::to_string(volume));
+    Refresh();
 }
 
 void DeskDisplay::StartTouch(i2c_master_bus_handle_t bus) {
@@ -447,33 +591,72 @@ void DeskDisplay::StartTouch(i2c_master_bus_handle_t bus) {
 
 void DeskDisplay::TouchTask(void* arg) {
     auto self = static_cast<DeskDisplay*>(arg);
-    bool down = false;
+    enum class Gesture { kNone, kPending, kVolume, kDone };
+    auto gesture = Gesture::kNone;
     int start_x = 0, start_y = 0, x = 0, y = 0;
+    int start_volume = 0, volume = 0;
+    int misses = 0;
+    int64_t start_us = 0;
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(25));
+        vTaskDelay(pdMS_TO_TICKS(20));
         const uint8_t reg = 0x02;
         uint8_t raw[5] = {};
         // A failed read counts as "no finger": some controllers sleep despite the setting.
         const bool ok =
             i2c_master_transmit_receive(self->touch_, &reg, 1, raw, sizeof(raw), 20) == ESP_OK;
-        const int fingers = ok ? (raw[0] & 0x0F) : 0;
-        if (fingers == 1) {
-            x = ((raw[1] & 0x0F) << 8) | raw[2];
-            y = ((raw[3] & 0x0F) << 8) | raw[4];
-            if (!down) {
-                down = true;
-                start_x = x;
+        const bool down = ok && (raw[0] & 0x0F) == 1;
+        if (!down) {
+            // One missed sample must not split a gesture in two.
+            if (gesture == Gesture::kNone || ++misses < 2) {
+                continue;
+            }
+            const int dx = x - start_x, dy = y - start_y;
+            if (gesture == Gesture::kVolume) {
+                self->OnVolumeDrag(volume, true);
+            } else if (gesture == Gesture::kPending) {
+                if (std::abs(dx) >= kSwipePixels && std::abs(dx) > std::abs(dy)) {
+                    self->OnSwipe(dx < 0 ? 1 : -1);
+                } else if (std::abs(dx) <= kTapPixels && std::abs(dy) <= kTapPixels) {
+                    self->OnTap(start_y);
+                }
+            }
+            gesture = Gesture::kNone;
+            DisplayLockGuard lock(self);
+            if (self->orb_ != nullptr) {
+                self->orb_->SetTouch(false, 0, 0);
+            }
+            continue;
+        }
+
+        misses = 0;
+        x = ((raw[1] & 0x0F) << 8) | raw[2];
+        y = ((raw[3] & 0x0F) << 8) | raw[4];
+        if (gesture == Gesture::kNone) {
+            gesture = Gesture::kPending;
+            start_x = x;
+            start_y = y;
+            start_us = esp_timer_get_time();
+            start_volume = Board::GetInstance().GetAudioCodec()->output_volume();
+        }
+        const int dx = x - start_x, dy = y - start_y;
+        if (gesture == Gesture::kPending) {
+            if (std::abs(dy) >= kSwipePixels && std::abs(dy) > std::abs(dx) * 2) {
+                gesture = Gesture::kVolume;
                 start_y = y;
+            } else if (std::abs(dx) <= kTapPixels && std::abs(dy) <= kTapPixels &&
+                       esp_timer_get_time() - start_us >= kLongPressUs) {
+                gesture = Gesture::kDone;
+                self->OnLongPress();
             }
-        } else if (down) {
-            down = false;
-            const int dx = x - start_x;
-            const int dy = y - start_y;
-            if (std::abs(dx) >= kSwipePixels && std::abs(dx) > std::abs(dy)) {
-                self->OnSwipe(dx < 0 ? 1 : -1);
-            } else if (std::abs(dx) <= kTapPixels && std::abs(dy) <= kTapPixels) {
-                self->OnTap();
-            }
+        }
+        if (gesture == Gesture::kVolume) {
+            // Never drag down to silence: a muted assistant looks broken.
+            volume = std::clamp(start_volume + (start_y - y) / kPixelsPerVolumeStep, 10, 100);
+            self->OnVolumeDrag(volume, false);
+        }
+        DisplayLockGuard lock(self);
+        if (self->orb_ != nullptr) {
+            self->orb_->SetTouch(true, x, y);
         }
     }
 }
@@ -488,20 +671,20 @@ bool DeskDisplay::Parse(const std::string& body, Data& out) {
     out.stuck = JsonInt(root.get(), "stuck");
     out.next = JsonString(root.get(), "next");
     const cJSON* item = nullptr;
-    cJSON_ArrayForEach(item, cJSON_GetObjectItem(root.get(), "tasks")) {
+    cJSON_ArrayForEach (item, cJSON_GetObjectItem(root.get(), "tasks")) {
         if (out.tasks.size() >= kTaskRows) {
             break;
         }
         out.tasks.push_back({JsonString(item, "title"), JsonString(item, "state")});
     }
-    cJSON_ArrayForEach(item, cJSON_GetObjectItem(root.get(), "projects")) {
+    cJSON_ArrayForEach (item, cJSON_GetObjectItem(root.get(), "projects")) {
         if (out.projects.size() >= 8) {
             break;
         }
         Project project;
         project.name = JsonString(item, "name");
-        project.waiting = JsonString(item, "waiting");
-        project.doing = JsonString(item, "doing");
+        project.waiting = JsonInt(item, "waiting");
+        project.doing = JsonInt(item, "doing");
         project.done = JsonInt(item, "done");
         project.total = JsonInt(item, "total");
         out.projects.push_back(std::move(project));

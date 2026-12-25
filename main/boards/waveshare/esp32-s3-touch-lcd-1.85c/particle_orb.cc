@@ -1,0 +1,253 @@
+#include "particle_orb.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace {
+constexpr float kPi = 3.14159265f;
+
+float Approach(float value, float target, float rate, float dt) {
+    return value + (target - value) * (1.0f - std::exp(-rate * dt));
+}
+
+float Clamp01(float v) { return std::min(1.0f, std::max(0.0f, v)); }
+
+inline uint16_t AddPixel(uint16_t dst, int r, int g, int b) {
+    r += dst >> 11;
+    g += (dst >> 5) & 0x3F;
+    b += dst & 0x1F;
+    return static_cast<uint16_t>((std::min(r, 31) << 11) | (std::min(g, 63) << 5) |
+                                 std::min(b, 31));
+}
+}  // namespace
+
+ParticleOrb::ParticleOrb(uint16_t* pixels, int size) : pixels_(pixels), size_(size) {
+    particles_.reserve(kCount);
+    for (int i = 0; i < kCount; ++i) {
+        // Fibonacci sphere: even coverage without storing a mesh.
+        const float y = 1.0f - 2.0f * (i + 0.5f) / kCount;
+        const float r = std::sqrt(1.0f - y * y);
+        const float a = 2.39996323f * i;
+        const float hash = std::sin(i * 12.9898f) * 43758.547f;
+        const float unit = hash - std::floor(hash);
+        particles_.push_back(
+            {r * std::cos(a), y, r * std::sin(a), unit * 2 * kPi, unit * 2.0f - 1.0f});
+    }
+    for (int radius = kMinRadius; radius <= kMaxRadius; ++radius) {
+        const int side = radius * 2 + 1;
+        kernels_[radius].resize(side * side);
+        for (int y = -radius; y <= radius; ++y) {
+            for (int x = -radius; x <= radius; ++x) {
+                const float d = std::sqrt(static_cast<float>(x * x + y * y)) / (radius + 0.5f);
+                const float v = d >= 1.0f ? 0.0f : std::pow(1.0f - d, 1.8f);
+                kernels_[radius][(y + radius) * side + x + radius] =
+                    static_cast<uint8_t>(v * 255.0f);
+            }
+        }
+    }
+    for (int i = 0; i < 1024; ++i) {
+        sine_[i] = std::sin(i * 2 * kPi / 1024);
+    }
+    for (int i = 0; i < 256; ++i) {
+        // Indexed by squared distance, which avoids a square root per pixel.
+        const float d = std::sqrt(i / 255.0f);
+        glow_[i] = static_cast<uint8_t>(std::pow(1.0f - d, 1.7f) * 255.0f);
+    }
+}
+
+// A table keeps thousands of evaluations per frame affordable.
+float ParticleOrb::Sin(float a) const {
+    return sine_[static_cast<int>(a * (1024.0f / (2 * kPi)) + 65536.0f) & 1023];
+}
+
+ParticleOrb::Color ParticleOrb::Mix(const Color& a, const Color& b, float t) {
+    return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
+}
+
+void ParticleOrb::SetTouch(bool down, int x, int y) {
+    touch_down_ = down;
+    if (down) {
+        touch_x_ = static_cast<float>(x);
+        touch_y_ = static_cast<float>(y);
+    }
+}
+
+void ParticleOrb::DrawGlow(float cx, float cy, float radius, const Color& color, float strength) {
+    if (strength <= 0.01f) {
+        return;
+    }
+    // Ordered dithering hides RGB565 banding in the dark gradient.
+    static const uint8_t kBayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+    const int r = static_cast<int>(color.r * strength * 31 * 16);
+    const int g = static_cast<int>(color.g * strength * 63 * 16);
+    const int b = static_cast<int>(color.b * strength * 31 * 16);
+    const int icx = static_cast<int>(cx), icy = static_cast<int>(cy);
+    const int rad = static_cast<int>(radius);
+    const int rad2 = rad * rad;
+    const int scale = (255 << 12) / std::max(1, rad2);
+    for (int y = std::max(0, icy - rad); y < std::min(size_, icy + rad); ++y) {
+        const int dy2 = (y - icy) * (y - icy);
+        uint16_t* row = pixels_ + y * size_;
+        for (int x = std::max(0, icx - rad); x < std::min(size_, icx + rad); ++x) {
+            const int d2 = (x - icx) * (x - icx) + dy2;
+            if (d2 >= rad2) {
+                continue;
+            }
+            const int v = glow_[(d2 * scale) >> 12];
+            const int dither = kBayer[((y & 3) << 2) | (x & 3)] * 255;
+            row[x] = AddPixel(row[x], (r * v + dither) >> 12, (g * v + dither) >> 12,
+                              (b * v + dither) >> 12);
+        }
+    }
+}
+
+void ParticleOrb::DrawParticle(float x, float y, int radius, const Color& color, float strength) {
+    const int cx = static_cast<int>(std::lround(x));
+    const int cy = static_cast<int>(std::lround(y));
+    if (cx < radius || cy < radius || cx >= size_ - radius || cy >= size_ - radius) {
+        return;
+    }
+    const int r = static_cast<int>(std::min(1.0f, color.r * strength) * 31);
+    const int g = static_cast<int>(std::min(1.0f, color.g * strength) * 63);
+    const int b = static_cast<int>(std::min(1.0f, color.b * strength) * 31);
+    const uint8_t* kernel = kernels_[radius].data();
+    for (int dy = -radius; dy <= radius; ++dy) {
+        uint16_t* row = pixels_ + (cy + dy) * size_ + cx - radius;
+        for (int dx = 0; dx <= radius * 2; ++dx) {
+            const int v = *kernel++;
+            if (v != 0) {
+                row[dx] = AddPixel(row[dx], (r * v) >> 8, (g * v) >> 8, (b * v) >> 8);
+            }
+        }
+    }
+}
+
+void ParticleOrb::Step(float dt) {
+    dt = std::min(dt, 0.2f);
+    time_ += dt;
+    const bool ring = mode_ == Mode::kRing;
+    gather_ = Approach(gather_, ring ? 0.0f : 1.0f, 5.0f, dt);
+    // Fast attack and slower release read as speech rather than flicker.
+    const float target = Clamp01(level_target_);
+    level_ = Approach(level_, target, target > level_ ? 22.0f : 7.0f, dt);
+    fill_mix_ = Approach(fill_mix_, fill_target_ >= 0 ? 1.0f : 0.0f, 6.0f, dt);
+    if (fill_target_ >= 0) {
+        fill_ = Approach(std::max(0.0f, fill_), fill_target_, 6.0f, dt);
+    }
+    push_ = Approach(push_, touch_down_ ? 1.0f : 0.0f, touch_down_ ? 18.0f : 6.0f, dt);
+
+    Color palette[3] = {{0.30f, 0.62f, 1.0f}, {0.42f, 0.42f, 1.0f}, {0.30f, 0.50f, 1.0f}};
+    float spin = 0.5f;
+    if (mode_ == Mode::kListening) {
+        palette[0] = {0.10f, 0.95f, 1.0f};
+        palette[1] = {0.15f, 0.40f, 1.0f};
+        palette[2] = {0.20f, 1.0f, 0.75f};
+    } else if (mode_ == Mode::kThinking) {
+        palette[0] = {0.85f, 0.80f, 1.0f};
+        palette[1] = {0.45f, 0.35f, 1.0f};
+        palette[2] = {0.30f, 0.75f, 1.0f};
+        spin = 2.6f;
+    } else if (mode_ == Mode::kSpeaking) {
+        palette[0] = {1.0f, 0.30f, 0.65f};
+        palette[1] = {0.35f, 0.35f, 1.0f};
+        palette[2] = {0.20f, 0.85f, 1.0f};
+        spin = 0.9f;
+    }
+    const float blend = 1.0f - std::exp(-5.0f * dt);
+    for (int i = 0; i < 3; ++i) {
+        palette_[i] = Mix(palette_[i], palette[i], blend);
+    }
+    spin_ += dt * (spin + level_ * 1.6f);
+    // A filled ring must stay put so that the lit arc is readable.
+    ring_spin_ += dt * 0.05f * (1.0f - fill_mix_);
+
+    std::memset(pixels_, 0, static_cast<size_t>(size_) * size_ * sizeof(uint16_t));
+
+    const float scale = size_ / 360.0f;
+    const float center = size_ * 0.5f;
+    const float orb_y = center - 32.0f * scale * gather_;
+    const float breathe = std::sin(time_ * 1.6f) * 0.03f;
+    const float pulse = mode_ == Mode::kThinking ? 0.80f + 0.05f * std::sin(time_ * 6.0f) : 1.0f;
+    const float orb_radius = 86.0f * scale * (pulse + breathe + level_ * 0.26f);
+    // Three drifting lights inside the sphere; they spread and brighten with the voice.
+    for (int i = 0; i < 3; ++i) {
+        const float a = time_ * (0.9f + 0.25f * i) * (i == 1 ? -1.0f : 1.0f) + i * 2.1f;
+        const float reach = orb_radius * (0.30f + 0.22f * level_);
+        DrawGlow(center + Sin(a + kPi / 2) * reach, orb_y + Sin(a * 1.3f) * reach * 0.8f,
+                 orb_radius * (0.86f + 0.12f * Sin(time_ * 1.9f + i * 2.0f)), palette_[i],
+                 gather_ * gather_ * (0.36f + 0.50f * level_));
+    }
+
+    const float sin_spin = std::sin(spin_), cos_spin = std::cos(spin_);
+    const float tilt = 0.45f + 0.2f * std::sin(time_ * 0.4f);
+    const float sin_tilt = std::sin(tilt), cos_tilt = std::cos(tilt);
+    const float wobble = 0.05f + 0.34f * level_;
+    const float push_radius = 62.0f * scale;
+
+    for (int i = 0; i < kCount; ++i) {
+        const Particle& p = particles_[i];
+
+        // Sphere: rotate, then ripple the surface.
+        const float ripple = Sin(p.x * 3.4f + time_ * 3.1f) * Sin(p.y * 4.1f - time_ * 2.3f) +
+                             0.5f * Sin(p.z * 5.0f + time_ * 4.7f);
+        // A few particles float off the surface like dust.
+        const float stray = p.jitter > 0.7f ? (p.jitter - 0.7f) * (0.5f + 1.2f * level_) : 0.0f;
+        const float radius = orb_radius * (1.0f + wobble * ripple + stray);
+        const float x1 = p.x * cos_spin + p.z * sin_spin;
+        const float z1 = p.z * cos_spin - p.x * sin_spin;
+        const float y2 = p.y * cos_tilt - z1 * sin_tilt;
+        const float depth = (p.y * sin_tilt + z1 * cos_tilt + 1.0f) * 0.5f;  // 0 back, 1 front
+        const float perspective = 0.86f + 0.20f * depth;
+        const float sphere_x = center + x1 * radius * perspective;
+        const float sphere_y = orb_y + y2 * radius * perspective;
+
+        // Ring: clockwise from the top, with a slow shimmer.
+        const float fraction = (i + 0.5f) / kCount;
+        const float angle = fraction * 2 * kPi + ring_spin_ - kPi / 2;
+        const float drift = Sin(time_ * 0.9f + p.phase);
+        const float ring_radius =
+            (164.0f + p.jitter * 5.0f * (1.0f - 0.5f * fill_mix_) + drift * 2.0f) * scale;
+        const float ring_x = center + Sin(angle + kPi / 2) * ring_radius;
+        const float ring_y = center + Sin(angle) * ring_radius;
+
+        // Stagger the transition so particles stream in rather than jump together.
+        const float t = Clamp01(gather_ * 1.35f - 0.35f * (p.jitter * 0.5f + 0.5f));
+        const float ease = t * t * (3.0f - 2.0f * t);
+        float x = ring_x + (sphere_x - ring_x) * ease;
+        float y = ring_y + (sphere_y - ring_y) * ease;
+        // Curved flight path.
+        const float swirl = Sin(ease * kPi) * 26.0f * scale;
+        x += -Sin(angle) * swirl;
+        y += Sin(angle + kPi / 2) * swirl;
+
+        if (push_ > 0.02f) {
+            const float dx = x - touch_x_, dy = y - touch_y_;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 < push_radius * push_radius) {
+                const float d = std::sqrt(d2) + 0.01f;
+                const float force = push_ * (1.0f - d / push_radius) * 30.0f * scale;
+                x += dx / d * force;
+                y += dy / d * force;
+            }
+        }
+
+        const float wave = 0.5f + 0.5f * Sin(angle * 2.0f - time_ * 0.7f);
+        const float free_glow = 0.20f + 0.60f * wave * wave + 0.10f * drift;
+        const float lit = Clamp01((fill_ - fraction) * kCount * 0.25f + 0.5f);
+        const float ring_glow = free_glow * (1.0f - fill_mix_) + (0.12f + 1.0f * lit) * fill_mix_;
+        const float sphere_glow =
+            (0.22f + 0.95f * depth * depth) * (0.75f + 0.45f * level_) * (1.0f + 0.35f * p.jitter);
+        const float strength = ring_glow + (sphere_glow - ring_glow) * ease;
+
+        const float sphere_size = 1.6f + 1.9f * depth + 1.0f * level_ * depth;
+        const float ring_size = 2.5f + 1.0f * p.jitter;
+        const int size = std::clamp(
+            static_cast<int>(std::lround((ring_size + (sphere_size - ring_size) * ease) * scale)),
+            kMinRadius, kMaxRadius);
+        const float hue = Clamp01(0.5f + 0.5f * y2 + 0.25f * ripple);
+        const Color tint = hue < 0.5f ? Mix(palette_[0], palette_[2], hue * 2.0f)
+                                      : Mix(palette_[2], palette_[1], hue * 2.0f - 1.0f);
+        DrawParticle(x, y, size, Mix(tint, {1.0f, 1.0f, 1.0f}, 0.35f * depth * ease), strength);
+    }
+}

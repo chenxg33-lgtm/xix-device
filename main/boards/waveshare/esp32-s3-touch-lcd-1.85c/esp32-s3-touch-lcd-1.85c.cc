@@ -214,6 +214,29 @@ static const st77916_lcd_init_cmd_t vendor_specific_init_new[] = {
     {0x29, (uint8_t []){0x00}, 1, 0},  
 };
 
+#ifdef CONFIG_VERSION_1_0
+#if CONFIG_USE_DESK_DISPLAY
+// Lets the particle animation follow the voice in both directions.
+class SimplexCodec : public NoAudioCodecSimplex {
+public:
+    using NoAudioCodecSimplex::NoAudioCodecSimplex;
+
+protected:
+    int Write(const int16_t* data, int samples) override {
+        DeskDisplay::FeedAudio(true, data, samples);
+        return NoAudioCodecSimplex::Write(data, samples);
+    }
+    int Read(int16_t* dest, int samples) override {
+        const int read = NoAudioCodecSimplex::Read(dest, samples);
+        DeskDisplay::FeedAudio(false, dest, read);
+        return read;
+    }
+};
+#else
+using SimplexCodec = NoAudioCodecSimplex;
+#endif
+#endif
+
 class CustomBoard : public WifiBoard {
 private:
     Button boot_button_;
@@ -389,7 +412,7 @@ public:
 
     #ifdef CONFIG_VERSION_1_0
     virtual AudioCodec* GetAudioCodec() override {
-        static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+        static SimplexCodec audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT, I2S_STD_SLOT_LEFT, AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN, I2S_STD_SLOT_RIGHT); // I2S_STD_SLOT_LEFT / I2S_STD_SLOT_RIGHT / I2S_STD_SLOT_BOTH
 
         return &audio_codec;
