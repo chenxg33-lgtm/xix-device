@@ -671,7 +671,8 @@ void DeskDisplay::TouchTask(void* arg) {
         }
         if (gesture == Gesture::kVolume) {
             // Never drag down to silence: a muted assistant looks broken.
-            volume = std::clamp(start_volume + (start_y - y) / kPixelsPerVolumeStep, kMinVolume, 100);
+            volume =
+                std::clamp(start_volume + (start_y - y) / kPixelsPerVolumeStep, kMinVolume, 100);
             self->OnVolumeDrag(volume, false);
         }
         DisplayLockGuard lock(self);
