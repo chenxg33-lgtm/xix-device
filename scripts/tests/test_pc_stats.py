@@ -1,4 +1,5 @@
 import socket
+import struct
 import sys
 import time
 import unittest
@@ -16,6 +17,49 @@ class PcStatsTest(unittest.TestCase):
         self.assertEqual(pc_stats.cpu_load(0, 0, 0), 0)
         self.assertEqual(pc_stats.gpu_load("7\n42\n"), 42)
         self.assertEqual(pc_stats.gpu_load("[N/A]\n"), -1)
+
+    def test_introduction(self):
+        self.assertEqual(pc_stats.introduction(True, "My PC_1"), b"xixpc2 1 MyPC1")
+        self.assertEqual(pc_stats.introduction(False, "\u7535\u8111"), b"xixpc2 0 PC")
+
+    def test_plays_the_microphone(self):
+        class Output:
+            blocks, left, closed = [], 0, False
+
+            def waiting(self):
+                return self.left
+
+            def write(self, data):
+                self.blocks.append(data)
+
+            def close(self):
+                self.closed = True
+
+        def packet(sequence):
+            return struct.pack("<8sI", pc_stats.MIC_MAGIC, sequence) + bytes([sequence % 256]) * 640
+
+        output = Output()
+        output.blocks = []
+        mic = pc_stats.MicPlayer(output)
+        played = lambda: [block[0] for block in output.blocks]  # noqa: E731
+        mic.packet(b"noise", 0.0)
+        mic.packet(packet(7), 0.0)
+        self.assertEqual(played(), [0, 0, 0, 0, 7])
+        output.left = 4
+        mic.packet(packet(8), 0.02)
+        mic.packet(packet(8), 0.03)  # repeated
+        mic.packet(packet(10), 0.04)  # one lost
+        self.assertEqual(played()[5:], [8, 0, 10])
+        output.left = mic.LIMIT
+        mic.packet(packet(11), 0.06)
+        self.assertEqual(len(output.blocks), 8)
+        output.left = 4
+        mic.packet(packet(1), 3.0)  # the display restarted
+        self.assertEqual(played()[8:], [1])
+        mic.tick(4.0)
+        self.assertFalse(output.closed)
+        mic.tick(5.5)
+        self.assertTrue(output.closed)
 
     def test_finds_loses_and_finds_the_display(self):
         display = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

@@ -98,6 +98,10 @@ private:
     void RenderPc();
     void RenderWifi();
     void ReadWifi();
+    void ToggleMic();
+    bool MicOn() const {
+        return mic_.state() == UsbMic::State::kOn || pc_.mic() == PcLink::Mic::kOn;
+    }
     bool TapWifi();
     void SetPage(int page, int direction);
     void SetTitle(lv_obj_t* label, const std::string& text);

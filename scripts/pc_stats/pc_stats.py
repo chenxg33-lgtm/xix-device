@@ -1,6 +1,11 @@
-"""Sends this computer's CPU, memory and GPU load to the desk display on the local network.
+"""Sends this computer's CPU, memory and GPU load to the desk display on the local network, and
+plays the display's microphone into a virtual sound cable.
 
-Windows only, standard library only. Reads load percentages and nothing else.
+Windows only, standard library only. Sends load percentages, the computer's name and whether there
+is a sound cable, nothing else.
+
+Programs can record the microphone when VB-CABLE (https://vb-audio.com/Cable/) is installed: choose
+"CABLE Output" as the microphone and switch the microphone on, on the display.
 
   pythonw pc_stats.py            run in the background
   python  pc_stats.py --verbose  print what is sent
@@ -13,7 +18,10 @@ Broadcasts until the display answers, then sends to it directly.
 import argparse
 import ctypes
 import os
+import re
+import select
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -22,6 +30,9 @@ from ctypes import wintypes
 from pathlib import Path
 
 PORT = 18600
+MIC_MAGIC = b"xixmic1\0"
+MIC_BYTES = 640  # 20 ms of 16 kHz 16-bit mono
+CABLE = "CABLE Input"
 INTERVAL = 2.0
 LOST_AFTER = 15.0
 NO_WINDOW = 0x08000000
@@ -116,10 +127,143 @@ class Gpu(threading.Thread):
             time.sleep(INTERVAL)
 
 
+def introduction(cable, name):
+    name = re.sub(r"[^A-Za-z0-9-]", "", name)[:16] or "PC"
+    return ("xixpc2 %d %s" % (cable, name)).encode("ascii")
+
+
+class MicPlayer:
+    """Turns numbered packets into a steady stream for an output of 20 ms blocks."""
+
+    LEAD = 4  # blocks of silence that hide uneven arrival
+    LIMIT = 15  # more than this waiting is delay; the two clocks drift apart slowly
+    SILENCE = bytes(MIC_BYTES)
+
+    def __init__(self, output):
+        self.output = output
+        self.last = None
+        self.heard = 0.0
+
+    def packet(self, data, now):
+        if len(data) != 12 + MIC_BYTES or not data.startswith(MIC_MAGIC):
+            return
+        (sequence,) = struct.unpack_from("<I", data, 8)
+        fresh = self.last is None or now - self.heard > 1
+        if not fresh and 0 <= self.last - sequence < 50:
+            return  # late or repeated
+        missing = 0 if fresh else sequence - self.last - 1
+        self.last, self.heard = sequence, now
+        waiting = self.output.waiting()
+        if waiting >= self.LIMIT:
+            return
+        silent = self.LEAD if waiting == 0 else missing if 0 < missing <= 5 else 0
+        for _ in range(silent):
+            self.output.write(self.SILENCE)
+        self.output.write(data[12:])
+
+    def tick(self, now):
+        if self.last is not None and now - self.heard > 2:
+            self.last = None
+            self.output.close()
+
+
+class WaveFormat(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [("tag", ctypes.c_uint16), ("channels", ctypes.c_uint16),
+                ("rate", ctypes.c_uint32), ("bytes_per_second", ctypes.c_uint32),
+                ("block", ctypes.c_uint16), ("bits", ctypes.c_uint16), ("extra", ctypes.c_uint16)]
+
+
+class WaveHeader(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_void_p), ("length", ctypes.c_uint32),
+                ("recorded", ctypes.c_uint32), ("user", ctypes.c_size_t),
+                ("flags", ctypes.c_uint32), ("loops", ctypes.c_uint32),
+                ("next", ctypes.c_void_p), ("reserved", ctypes.c_size_t)]
+
+
+class WaveOutCaps(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [("manufacturer", ctypes.c_uint16), ("product", ctypes.c_uint16),
+                ("version", ctypes.c_uint32), ("name", ctypes.c_wchar * 32),
+                ("formats", ctypes.c_uint32), ("channels", ctypes.c_uint16),
+                ("reserved", ctypes.c_uint16), ("support", ctypes.c_uint32)]
+
+
+class CableOutput:
+    """The playing end of the virtual sound cable, opened while there is something to play."""
+
+    DONE = 1
+
+    def __init__(self):
+        self.winmm = ctypes.WinDLL("winmm")
+        handle, size = ctypes.c_void_p, ctypes.c_uint32
+        self.winmm.waveOutOpen.argtypes = [
+            ctypes.POINTER(handle), size, ctypes.POINTER(WaveFormat), ctypes.c_size_t,
+            ctypes.c_size_t, size]
+        self.winmm.waveOutGetDevCapsW.argtypes = [
+            ctypes.c_size_t, ctypes.POINTER(WaveOutCaps), size]
+        for name in ("waveOutPrepareHeader", "waveOutUnprepareHeader", "waveOutWrite"):
+            getattr(self.winmm, name).argtypes = [handle, ctypes.POINTER(WaveHeader), size]
+        self.winmm.waveOutReset.argtypes = self.winmm.waveOutClose.argtypes = [handle]
+        self.handle = None
+        self.blocks = []  # (header, buffer), oldest first
+
+    def find(self):
+        for index in range(self.winmm.waveOutGetNumDevs()):
+            caps = WaveOutCaps()
+            if (self.winmm.waveOutGetDevCapsW(index, ctypes.byref(caps), ctypes.sizeof(caps)) == 0
+                    and caps.name.startswith(CABLE)):
+                return index
+        return None
+
+    def waiting(self):
+        while self.blocks and self.blocks[0][0].flags & self.DONE:
+            header, _ = self.blocks.pop(0)
+            self.winmm.waveOutUnprepareHeader(
+                self.handle, ctypes.byref(header), ctypes.sizeof(header))
+        return len(self.blocks)
+
+    def write(self, data):
+        if self.handle is None and not self.open():
+            return
+        buffer = ctypes.create_string_buffer(data, len(data))
+        header = WaveHeader(data=ctypes.addressof(buffer), length=len(data))
+        size = ctypes.sizeof(header)
+        if self.winmm.waveOutPrepareHeader(self.handle, ctypes.byref(header), size) != 0:
+            self.close()
+            return
+        self.blocks.append((header, buffer))
+        if self.winmm.waveOutWrite(self.handle, ctypes.byref(header), size) != 0:
+            self.close()  # the cable was removed; the next packet looks for it again
+
+    def open(self):
+        index = self.find()
+        if index is None:
+            return False
+        handle = ctypes.c_void_p()
+        layout = WaveFormat(1, 1, 16000, 32000, 2, 16, 0)
+        if self.winmm.waveOutOpen(ctypes.byref(handle), index, ctypes.byref(layout), 0, 0, 0) != 0:
+            return False
+        self.handle = handle
+        return True
+
+    def close(self):
+        if self.handle is None:
+            return
+        self.winmm.waveOutReset(self.handle)
+        for header, _ in self.blocks:
+            self.winmm.waveOutUnprepareHeader(
+                self.handle, ctypes.byref(header), ctypes.sizeof(header))
+        self.blocks.clear()
+        self.winmm.waveOutClose(self.handle)
+        self.handle = None
+
+
 class Link:
     """Finds the display by broadcasting from every local address, then talks to it alone."""
 
-    def __init__(self):
+    def __init__(self, mic=None):
+        self.mic = mic
         self.sockets = {}
         self.display = None  # (socket, address)
         self.heard = 0.0
@@ -146,11 +290,26 @@ class Link:
         for sock in self.sockets.values():
             while True:
                 try:
-                    data, address = sock.recvfrom(64)
+                    data, address = sock.recvfrom(2048)
                 except OSError:  # nothing waiting, or "port unreachable" from an old address
                     break
                 if data == b"xixdesk1" and address[1] == PORT:
                     self.display, self.heard = (sock, address), now
+                elif self.mic and self.display and address == self.display[1]:
+                    self.mic.packet(data, now)
+
+    def wait(self, seconds):
+        """Plays what arrives until it is time to send again."""
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            if not self.sockets:
+                time.sleep(left)
+                return
+            select.select(list(self.sockets.values()), [], [], min(left, 0.5))
+            now = time.monotonic()
+            self.listen(now)
+            if self.mic:
+                self.mic.tick(now)
 
     def send(self, data, now):
         self.listen(now)
@@ -197,12 +356,14 @@ def remove():
 def run(verbose):
     if not only_instance():
         return
-    cpu, gpu, link = Cpu(), Gpu(), Link()
+    cable = CableOutput()
+    cpu, gpu, link = Cpu(), Gpu(), Link(MicPlayer(cable))
     gpu.start()
     while True:
-        time.sleep(INTERVAL)
+        link.wait(INTERVAL)
         data = message(cpu.load(), memory_load(), gpu.load)
         link.send(data, time.monotonic())
+        link.send(introduction(cable.find() is not None, socket.gethostname()), time.monotonic())
         if verbose:
             print(data.decode(), "->", link.display[1][0] if link.display else "broadcast",
                   flush=True)

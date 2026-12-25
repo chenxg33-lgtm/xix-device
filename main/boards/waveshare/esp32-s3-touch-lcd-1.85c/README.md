@@ -40,9 +40,18 @@
 
 ### 当电脑的麦克风
 
-用 USB 线连着电脑，在「电脑」里的麦克风页点一下打开，电脑上会出现「Iris Desk Mic」（标准 USB 麦克风，16 kHz 单声道，不用装驱动）。外圈变绿，粒子跟着声音动：声音从顶上往两边传下去。电脑正在录音时不息屏。
+在「电脑」里的麦克风页点一下开关。打开后外圈变绿，粒子跟着声音动：声音从顶上往两边传下去。
 
-芯片只有一个 USB 口，**打开麦克风时串口会消失，不能刷机**。关掉麦克风或重启就恢复。
+| | 插着电脑的 USB 口 | 没插电脑 |
+| --- | --- | --- |
+| 走哪里 | USB | Wi-Fi，要和电脑在同一个局域网 |
+| 电脑上要装 | 不用装 | 下面的小程序，加 [VB-CABLE](https://vb-audio.com/Cable/)（要管理员权限，装完重启） |
+| 录音软件里选 | Iris Desk Mic | CABLE Output |
+
+板子自己判断走哪边。电脑正在录音（USB）或麦克风开着（Wi-Fi）时不息屏，Wi-Fi 时屏幕上写着发给哪台电脑。电脑 8 秒没消息，Wi-Fi 麦克风自动关。
+
+- 芯片只有一个 USB 口，**USB 麦克风开着时串口会消失，不能刷机**。关掉或重启就恢复。
+- Wi-Fi 麦克风的声音在局域网里不加密，也不核对对方身份，只在自己信得过的网络里用。
 
 ### 看电脑负载
 
@@ -52,20 +61,9 @@
 python scripts/pc_stats/pc_stats.py --install
 ```
 
-以后登录时自动启动。它只发 CPU、内存、显卡三个百分比（UDP 18600），用 `--remove` 取消。在板子回应之前，它会在局域网里广播。
+以后登录时自动启动。它只发 CPU、内存、显卡三个百分比，加上电脑名和有没有装 VB-CABLE（UDP 18600），用 `--remove` 取消。在板子回应之前，它会在局域网里广播。
 
-## 编译和刷机
-
-需要 ESP-IDF 6.1。唤醒词在编译时写进资源分区：
-
-```bash
-python scripts/build.py waveshare/esp32-s3-touch-lcd-1.85c --name esp32-s3-touch-lcd-1.85c-desk-v1 \
-  --language zh-CN --wake-word "custom:ni hao ai rui si=你好艾瑞斯;ai rui si=艾瑞斯;ai ri si=艾瑞斯;ai rui shi=艾瑞斯"
-```
-
-分段刷，不要擦 NVS（里面有 Wi-Fi、服务器地址和令牌），也不要用合并的整片固件。资源分区（0x800000）只在唤醒词或字体变了时才刷。
-
-唤醒门槛（`CUSTOM_WAKE_WORD_THRESHOLD`）和窗口（`CUSTOM_WAKE_WORD_DURATION_MS`）的默认值在 `main/Kconfig.projbuild`。门槛调低会更容易叫醒，也更容易把旁边人的话当成在叫它。
+编译、刷机、看日志见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
 ## 数据从哪来
 
@@ -79,7 +77,7 @@ python scripts/build.py waveshare/esp32-s3-touch-lcd-1.85c --name esp32-s3-touch
 | `desk_display.*` | 页面、触摸、勿扰、取数据、Wi-Fi 页 |
 | `particle_orb.*` | 粒子，不依赖 ESP-IDF，可以在电脑上编译预览 |
 | `usb_mic.*`、`tinyusb_config/` | USB 麦克风 |
-| `pc_link.*` | 收电脑负载 |
+| `pc_link.*` | 收电脑负载，发 Wi-Fi 麦克风的声音 |
 | `font_desk_*.c` | 只含界面用到的字，加了新文案要按文件头的命令重新生成 |
 
 叫醒后立刻录音、连上服务器再补发的部分在 `main/application.cc`，开关是 `CAPTURE_WHILE_CONNECTING`，最多存 10 秒。
@@ -88,4 +86,4 @@ python scripts/build.py waveshare/esp32-s3-touch-lcd-1.85c --name esp32-s3-touch
 
 - 没有回声参考，它说话时不能直接开口打断，要点屏幕。
 - 粒子球在说话时约 8–18 帧每秒，瓶颈是 LVGL 绘制。
-- 电脑麦克风只支持 USB，不支持 Wi-Fi。
+- Wi-Fi 麦克风约有 0.1–0.3 秒延迟（按缓冲估算，未实测），网络差时会断续。

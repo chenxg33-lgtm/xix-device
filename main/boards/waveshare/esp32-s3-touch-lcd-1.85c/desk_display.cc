@@ -11,6 +11,7 @@
 #include "system_info.h"
 #include "wifi_board.h"
 
+#include <driver/usb_serial_jtag.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -199,6 +200,7 @@ void DeskDisplay::FeedAudio(bool playback, const int16_t* data, int samples) {
     }
     if (!playback) {
         UsbMic::Feed(data, samples);
+        PcLink::Feed(data, samples);
     }
     uint32_t sum = 0;
     int count = 0;
@@ -471,7 +473,7 @@ void DeskDisplay::Animate() {
         fading |= fade.moving();
     }
     // Every page without a gauge of its own shows what the computer hears.
-    const bool mic_ring = resting && volume_until_us_ == 0 && mic_.state() == UsbMic::State::kOn &&
+    const bool mic_ring = resting && volume_until_us_ == 0 && MicOn() &&
                           (On(Page::kClock) || On(Page::kPc) || On(Page::kWifi) || On(Page::kMic));
     const bool lively = !resting || mic_ring || fading || now < volume_until_us_ ||
                         now - page_changed_us_ < 1500 * 1000;
@@ -609,7 +611,8 @@ void DeskDisplay::UpdateSession(int64_t now) {
 bool DeskDisplay::UpdateScreenPower(int64_t now) {
     // The load page is meant to be watched, for as long as the computer reports.
     // So does a microphone that is being recorded: nobody should forget that it is on.
-    const bool watching = (On(Page::kPcStats) && pc_.stats().fresh) || UsbMic::Recording();
+    const bool watching = (On(Page::kPcStats) && pc_.stats().fresh) || UsbMic::Recording() ||
+                          pc_.mic() == PcLink::Mic::kOn;
     const bool setup = Application::GetInstance().GetDeviceState() == kDeviceStateWifiConfiguring;
     const bool busy = watching || !system_text_.empty() || volume_until_us_ != 0 ||
                       Application::GetInstance().GetDeviceState() != kDeviceStateIdle;
@@ -790,7 +793,8 @@ void DeskDisplay::RenderCaption() {
 void DeskDisplay::RenderPc() {
     const auto stats = pc_.stats();
     const auto state = mic_.state();
-    const bool mic = state == UsbMic::State::kOn;
+    const auto wireless = pc_.mic();
+    const bool mic = MicOn();
     char text[48];
     if (stats.fresh) {
         snprintf(text, sizeof(text), "麦克风%s    CPU %d%%", mic ? "开" : "关", stats.cpu);
@@ -800,12 +804,17 @@ void DeskDisplay::RenderPc() {
     SetText(pc_line_, text);
     SetTitle(mic_title_, mic ? "麦克风已开" : "麦克风已关");
     SetColor(mic_title_, mic ? kGreen : kText);
-    const char* line = "点一下打开";
-    if (mic) {
+    std::string line = "点一下打开";
+    if (wireless == PcLink::Mic::kOn) {
+        // Says who is listening.
+        line = "发给 " + pc_.name();
+    } else if (wireless == PcLink::Mic::kNoCable) {
+        line = "电脑要先装驱动";
+    } else if (mic) {
         line = "点一下关";
     } else if (state == UsbMic::State::kConnecting) {
         line = "连接中";
-    } else if (state == UsbMic::State::kNoComputer) {
+    } else if (state == UsbMic::State::kNoComputer || wireless == PcLink::Mic::kNoComputer) {
         line = "没连上电脑";
     }
     SetText(mic_line_, line);
@@ -834,6 +843,18 @@ void DeskDisplay::RenderWifi() {
     }
     // The hotspot opens its page by itself on most phones; the address is for the others.
     SetText(setup_line_, confirm ? "再点一下退出" : "192.168.4.1");
+}
+
+// Through the cable when there is a computer at its other end, otherwise over Wi-Fi.
+void DeskDisplay::ToggleMic() {
+    const auto state = mic_.state();
+    const bool wired = state == UsbMic::State::kOn || state == UsbMic::State::kConnecting;
+    if (wired || (pc_.mic() != PcLink::Mic::kOn && usb_serial_jtag_is_connected())) {
+        pc_.StopMic();
+        mic_.Toggle();
+    } else {
+        pc_.ToggleMic();
+    }
 }
 
 // Must be called without the display lock: the Wi-Fi manager's callbacks take it.
@@ -1132,7 +1153,7 @@ void DeskDisplay::OnTap() {
             return;
         }
         if (idle && On(Page::kMic)) {
-            mic_.Toggle();
+            ToggleMic();
             page_changed_us_ = esp_timer_get_time();
             RenderPc();
             return;
