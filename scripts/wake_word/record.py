@@ -12,6 +12,7 @@ import argparse
 import array
 import ctypes
 import pathlib
+import re
 import sys
 import time
 import wave
@@ -142,6 +143,11 @@ def peak(samples):
     return max((abs(value) for value in samples), default=0)
 
 
+def folder_name(who):
+    """A person's name as a folder, whatever was typed."""
+    return re.sub(r"[^\w-]", "", who).strip("_")[:20] or "someone"
+
+
 class Session:
     """Cuts the incoming sound into one file per prompt. Prompts that stayed silent come again."""
 
@@ -198,6 +204,13 @@ class Window:
         self.head.pack(expand=True)
         self.hint = tkinter.Label(self.root, bg="black", fg="#9aa3b2", font=(font, 26))
         self.hint.pack()
+        who = tkinter.Frame(self.root, bg="black")
+        who.pack(pady=(24, 0))
+        tkinter.Label(who, text="谁在录", bg="black", fg="#9aa3b2", font=(font, 18)).pack(
+            side="left", padx=12)
+        self.who = tkinter.Entry(who, font=(font, 18), width=12)
+        self.who.insert(0, "我")
+        self.who.pack(side="left")
         self.meter = tkinter.Canvas(self.root, height=16, bg="#222", highlightthickness=0)
         self.meter.pack(fill="x", padx=80, pady=30)
         self.button = tkinter.Button(self.root, text="开始", font=(font, 20), command=self.toggle)
@@ -224,7 +237,9 @@ class Window:
             self.show("麦克风打不开", "可能有别的程序占着，关掉再试")
             return
         self.session = Session(
-            prompts(self.word), pathlib.Path(self.folder) / time.strftime("%Y%m%d-%H%M%S"))
+            prompts(self.word),
+            pathlib.Path(self.folder) / folder_name(self.who.get())
+            / time.strftime("%Y%m%d-%H%M%S"))
         self.heard_at = time.monotonic()
         self.button.config(text="停止")
         self.prompt()

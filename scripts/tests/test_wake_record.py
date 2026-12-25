@@ -36,6 +36,11 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(results, ["again", "again", "stuck"])
         self.assertEqual(self.session.saved, 0)
 
+    def test_names_become_safe_folders(self):
+        self.assertEqual(record.folder_name(" 妈妈 "), "妈妈")
+        self.assertEqual(record.folder_name("../a:b"), "ab")
+        self.assertEqual(record.folder_name(""), "someone")
+
 
 if __name__ == "__main__":
     unittest.main()
