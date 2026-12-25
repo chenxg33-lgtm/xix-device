@@ -55,7 +55,11 @@ void WifiBoard::StartNetwork() {
 
     // Initialize WiFi manager
     WifiManagerConfig config;
+#if CONFIG_USE_DESK_DISPLAY
+    config.ssid_prefix = "Iris";
+#else
     config.ssid_prefix = "Xiaozhi";
+#endif
     config.language = Lang::CODE;
     config.advanced_groups = MakeXiaozhiPortalSettings();
 

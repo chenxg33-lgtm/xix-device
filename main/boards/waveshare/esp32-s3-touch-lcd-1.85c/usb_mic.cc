@@ -112,6 +112,8 @@ void UsbMic::Toggle() {
     xTaskNotifyGive(static_cast<TaskHandle_t>(task_));
 }
 
+bool UsbMic::Recording() { return g_recording; }
+
 void UsbMic::Feed(const int16_t* data, int samples) {
     if (g_recording) {
         xStreamBufferSend(g_samples, data, samples * sizeof(int16_t), 0);

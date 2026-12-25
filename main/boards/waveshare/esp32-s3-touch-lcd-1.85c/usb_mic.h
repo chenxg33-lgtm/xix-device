@@ -23,6 +23,8 @@ public:
     void Start();
     void Toggle();
     State state() const { return state_; }
+    // Whether some program on the computer is recording.
+    static bool Recording();
 
     // Everything the microphone hears, 16 kHz mono. Dropped while the computer is not recording.
     static void Feed(const int16_t* data, int samples);

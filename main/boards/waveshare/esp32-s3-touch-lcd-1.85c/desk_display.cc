@@ -9,6 +9,7 @@
 #include "ota.h"
 #include "settings.h"
 #include "system_info.h"
+#include "wifi_board.h"
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -16,6 +17,7 @@
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <wifi_manager.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -59,6 +61,7 @@ constexpr int kTapPixels = 25;
 constexpr int64_t kLongPressUs = 700 * 1000;
 // How long a touch lights the panel while "do not disturb" is on.
 constexpr int64_t kQuietLitUs = 5 * 1000 * 1000;
+constexpr int64_t kWifiConfirmUs = 5 * 1000 * 1000;
 constexpr int kPixelsPerVolumeStep = 3;
 constexpr int kMinVolume = 10;
 
@@ -291,6 +294,10 @@ void DeskDisplay::BuildPages() {
     SetTitle(MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText), "电脑");
     pc_line_ = MakeSmallLabel(page, 206 - kPanelTop, kMuted);
 
+    page = page_fade_[static_cast<int>(Page::kWifi)].obj;
+    wifi_title_ = MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText);
+    wifi_line_ = MakeSmallLabel(page, 206 - kPanelTop, kMuted);
+
     page = page_fade_[static_cast<int>(Page::kMic)].obj;
     mic_title_ = MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText);
     mic_line_ = MakeSmallLabel(page, 206 - kPanelTop, kMuted);
@@ -317,13 +324,34 @@ void DeskDisplay::BuildPages() {
     caption_fade_.obj = caption_;
     notice_ = MakeLabel(root_, 264, 220, 74, kText);
     notice_fade_.obj = notice_;
+    // Choosing a network: scanning the code joins the board's hotspot, whose page lists networks.
+    auto setup = MakeLayer(root_, false);
+    SetText(MakeSmallLabel(setup, 46, kText), "扫码选 Wi-Fi");
+    auto frame = lv_obj_create(setup);
+    lv_obj_set_size(frame, 172, 172);
+    lv_obj_align(frame, LV_ALIGN_TOP_MID, 0, 82);
+    lv_obj_set_style_bg_color(frame, lv_color_white(), 0);
+    lv_obj_set_style_border_width(frame, 0, 0);
+    lv_obj_set_style_radius(frame, 10, 0);
+    lv_obj_set_style_pad_all(frame, 0, 0);
+    lv_obj_set_scrollbar_mode(frame, LV_SCROLLBAR_MODE_OFF);
+    setup_code_ = lv_qrcode_create(frame);
+    lv_qrcode_set_size(setup_code_, 145);
+    lv_qrcode_set_dark_color(setup_code_, lv_color_black());
+    lv_qrcode_set_light_color(setup_code_, lv_color_white());
+    lv_obj_center(setup_code_);
+    setup_name_ = MakeSmallLabel(setup, 262, kText);
+    setup_line_ = MakeSmallLabel(setup, 290, kMuted);
+    setup_fade_.obj = setup;
+    setup_fade_.from_y = 0;
+
     auto layer = MakePanel(root_);
     volume_ = MakeBigNumber(layer, 118 - kPanelTop);
     SetText(MakeSmallLabel(layer, 224 - kPanelTop, kMuted), "音量");
     volume_fade_.obj = layer;
     volume_fade_.from_y = 0;
 
-    for (auto fade : {&caption_fade_, &notice_fade_, &volume_fade_, &dots_fade_}) {
+    for (auto fade : {&caption_fade_, &notice_fade_, &setup_fade_, &volume_fade_, &dots_fade_}) {
         SetHidden(fade->obj, true);
     }
     for (auto& fade : page_fade_) {
@@ -410,13 +438,16 @@ void DeskDisplay::Animate() {
     }
     const auto state = Application::GetInstance().GetDeviceState();
     const bool resting = state == kDeviceStateIdle || !system_text_.empty();
-    bool fading = caption_fade_.moving() || notice_fade_.moving() || volume_fade_.moving() ||
-                  dots_fade_.moving();
+    bool fading = caption_fade_.moving() || notice_fade_.moving() || setup_fade_.moving() ||
+                  volume_fade_.moving() || dots_fade_.moving();
     for (const auto& fade : page_fade_) {
         fading |= fade.moving();
     }
-    const bool lively =
-        !resting || fading || now < volume_until_us_ || now - page_changed_us_ < 1500 * 1000;
+    // Every page without a gauge of its own shows what the computer hears.
+    const bool mic_ring = resting && volume_until_us_ == 0 && mic_.state() == UsbMic::State::kOn &&
+                          (On(Page::kClock) || On(Page::kPc) || On(Page::kWifi) || On(Page::kMic));
+    const bool lively = !resting || mic_ring || fading || now < volume_until_us_ ||
+                        now - page_changed_us_ < 1500 * 1000;
     if (now - last_frame_us_ < (lively ? kTalkFrameUs : kRestFrameUs)) {
         return;
     }
@@ -433,7 +464,7 @@ void DeskDisplay::Animate() {
             leaving |= fade.shown > 0;
         }
     }
-    for (auto fade : {&caption_fade_, &notice_fade_, &volume_fade_, &dots_fade_}) {
+    for (auto fade : {&caption_fade_, &notice_fade_, &setup_fade_, &volume_fade_, &dots_fade_}) {
         fade->Step(fade_dt);
     }
     for (auto& fade : page_fade_) {
@@ -473,10 +504,9 @@ void DeskDisplay::Animate() {
     orb_->SetRingFill(fill);
     if (resting && fill < 0 && page_ == static_cast<int>(Page::kBoard)) {
         orb_->SetRingShares(data_.waiting, data_.doing, data_.stuck);
-    } else if (resting && fill < 0 && On(Page::kMic)) {
-        const bool on = mic_.state() == UsbMic::State::kOn;
-        orb_->SetRingMic(on);
-        level = on ? ReadLevel(false) : 0;
+    } else if (mic_ring || (resting && fill < 0 && On(Page::kMic))) {
+        orb_->SetRingMic(mic_ring);
+        level = mic_ring ? ReadLevel(false) : 0;
         orb_->SetLevel(level);
     } else if (resting && fill < 0 && On(Page::kPcStats)) {
         const auto stats = pc_.stats();
@@ -533,10 +563,12 @@ void DeskDisplay::UpdateSession(int64_t now) {
 // Returns whether there is anything to draw.
 bool DeskDisplay::UpdateScreenPower(int64_t now) {
     // The load page is meant to be watched, for as long as the computer reports.
-    const bool watching = On(Page::kPcStats) && pc_.stats().fresh;
+    // So does a microphone that is being recorded: nobody should forget that it is on.
+    const bool watching = (On(Page::kPcStats) && pc_.stats().fresh) || UsbMic::Recording();
+    const bool setup = Application::GetInstance().GetDeviceState() == kDeviceStateWifiConfiguring;
     const bool busy = watching || !system_text_.empty() || volume_until_us_ != 0 ||
                       Application::GetInstance().GetDeviceState() != kDeviceStateIdle;
-    if (active_us_ == 0 || touch_down_ || (busy && !quiet_)) {
+    if (active_us_ == 0 || touch_down_ || (busy && !quiet_) || setup) {
         active_us_ = now;
     }
     quiet_starting_ = quiet_starting_ && touch_down_;
@@ -580,21 +612,27 @@ void DeskDisplay::Refresh() {
     }
 
     // Errors and Wi-Fi setup instructions arrive as system messages and must stay readable.
-    const bool notice = !system_text_.empty();
+    const bool setup = state == kDeviceStateWifiConfiguring && !setup_ssid_.empty();
+    const bool notice = !system_text_.empty() && !setup;
     const bool volume = volume_until_us_ != 0;
     const bool idle = state == kDeviceStateIdle;
     for (int i = 0; i < kPageCount; ++i) {
         page_fade_[i].want = idle && !notice && !volume && i == page_;
     }
     dots_fade_.want = idle && !notice && !volume;
+    setup_fade_.want = setup;
     notice_fade_.want = notice;
     if (notice) {
-        SetText(notice_, system_text_);
+        // The instructions name a hotspot that is gone once a network has been chosen.
+        SetText(notice_, state == kDeviceStateWifiConfiguring ? "正在连 Wi-Fi" : system_text_);
     }
-    volume_fade_.want = volume && !notice;
+    volume_fade_.want = volume && !notice && !setup;
     if (idle) {
         RenderClock();
         RenderPc();
+    }
+    if (idle || setup) {
+        RenderWifi();
     }
 }
 
@@ -734,6 +772,72 @@ void DeskDisplay::RenderPc() {
     }
 }
 
+void DeskDisplay::RenderWifi() {
+    const bool confirm = esp_timer_get_time() < wifi_confirm_until_us_;
+    SetTitle(wifi_title_, confirm              ? "换 Wi-Fi？"
+                          : wifi_ssid_.empty() ? "Wi-Fi 未连上"
+                                               : wifi_ssid_);
+    SetText(wifi_line_, confirm ? "再点一下确认" : "点一下换 Wi-Fi");
+    if (setup_ssid_.empty()) {
+        return;
+    }
+    if (setup_shown_ != setup_ssid_) {
+        setup_shown_ = setup_ssid_;
+        const std::string code = "WIFI:T:nopass;S:" + setup_ssid_ + ";;";
+        lv_qrcode_update(setup_code_, code.data(), code.size());
+        SetText(setup_name_, setup_ssid_);
+    }
+    // The hotspot opens its page by itself on most phones; the address is for the others.
+    SetText(setup_line_, confirm ? "再点一下退出" : "192.168.4.1");
+}
+
+// Must be called without the display lock: the Wi-Fi manager's callbacks take it.
+void DeskDisplay::ReadWifi() {
+    auto& wifi = WifiManager::GetInstance();
+    const std::string setup = wifi.IsInitialized() ? wifi.GetApSsid() : "";
+    const std::string ssid = setup.empty() && wifi.IsConnected() ? wifi.GetSsid() : "";
+    DisplayLockGuard lock(this);
+    if (setup != setup_ssid_) {
+        wifi_confirm_until_us_ = 0;
+    }
+    setup_ssid_ = setup;
+    wifi_ssid_ = ssid;
+}
+
+// Offers other networks, or leaves that offer. Returns false when the tap means something else.
+bool DeskDisplay::TapWifi() {
+    const bool setup = Application::GetInstance().GetDeviceState() == kDeviceStateWifiConfiguring;
+    {
+        DisplayLockGuard lock(this);
+        const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle &&
+                          system_text_.empty() && On(Page::kWifi);
+        if (!setup && !idle) {
+            return false;
+        }
+        const int64_t now = esp_timer_get_time();
+        page_changed_us_ = now;
+        if (now >= wifi_confirm_until_us_) {
+            wifi_confirm_until_us_ = now + kWifiConfirmUs;
+            RenderWifi();
+            return true;
+        }
+        wifi_confirm_until_us_ = 0;
+        RenderWifi();
+    }
+    if (setup) {
+        // Goes back to the networks it knows. Stopping the web server takes a moment.
+        xTaskCreate(
+            [](void*) {
+                WifiManager::GetInstance().StopConfigAp();
+                vTaskDelete(nullptr);
+            },
+            "wifi_leave", 4096, nullptr, 3, nullptr);
+    } else {
+        static_cast<WifiBoard&>(Board::GetInstance()).EnterWifiConfigMode();
+    }
+    return true;
+}
+
 void DeskDisplay::RenderClock() {
     time_t now = time(nullptr);
     struct tm tm_now;
@@ -766,6 +870,10 @@ void DeskDisplay::RenderClock() {
 
     // Go back to the clock after a while so the desk view is predictable.
     const bool watching = On(Page::kPcStats) && pc_.stats().fresh;
+    if (wifi_confirm_until_us_ != 0 && now_us > wifi_confirm_until_us_) {
+        wifi_confirm_until_us_ = 0;
+        RenderWifi();
+    }
     if (page_ != 0 && !watching && now_us - page_changed_us_ > kReturnToClockUs) {
         SetPage(0, -1);
     }
@@ -787,6 +895,7 @@ void DeskDisplay::SetPage(int page, int direction) {
     page_fade_[page_].from_x = direction * 28;
     page_fade_[page_].from_y = 0;
     page_ = page;
+    wifi_confirm_until_us_ = 0;
     item_index_ = 0;
     page_fade_[page_].from_x = direction * 28;
     page_fade_[page_].from_y = 0;
@@ -914,6 +1023,7 @@ void DeskDisplay::SetTheme(Theme* theme) {
 
 void DeskDisplay::UpdateStatusBar(bool update_all) {
     SpiLcdDisplay::UpdateStatusBar(update_all);
+    ReadWifi();
     DisplayLockGuard lock(this);
     Refresh();
 }
@@ -963,6 +1073,9 @@ void DeskDisplay::OnStep(int direction) {
 }
 
 void DeskDisplay::OnTap() {
+    if (TapWifi()) {
+        return;
+    }
     auto& app = Application::GetInstance();
     std::string question;
     {

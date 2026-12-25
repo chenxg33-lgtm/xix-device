@@ -112,8 +112,7 @@ void ParticleOrb::ArcStyle(float fraction, float drift, Color& tint, float& glow
         glow = 0.30f + 0.05f * drift;
     } else if (arcs_ == Arcs::kMicOn) {
         tint = {0.35f, 0.84f, 0.55f};
-        glow = 0.45f + 0.10f * drift +
-               0.75f * level_ * (0.6f + 0.4f * Sin(fraction * 60.0f + time_ * 5.0f));
+        glow = 0.40f + 0.10f * drift;  // the loudness is added per particle
     } else if (arcs_ == Arcs::kGauges) {
         static constexpr Color kTints[3] = {
             {0.24f, 0.88f, 0.92f}, {0.36f, 0.58f, 1.0f}, {0.70f, 0.51f, 1.0f}};
@@ -231,9 +230,18 @@ void ParticleOrb::Enlarge(const Box& box) {
     }
 }
 
+float ParticleOrb::Heard(float seconds_ago) const {
+    const float at = std::max(0.0f, (seconds_ago + history_age_) / kHistoryStep);
+    const int index = static_cast<int>(at);
+    if (index >= kHistory - 1) {
+        return history_[kHistory - 1];
+    }
+    return history_[index] + (history_[index + 1] - history_[index]) * (at - index);
+}
+
 // Half width of the untouched middle of a row while only the ring is drawn.
-int ParticleOrb::RimInset(int y) const {
-    const float inner = 148.0f * size_ / 360.0f;
+int ParticleOrb::RimInset(int y, float inner) const {
+    inner *= size_ / 360.0f;
     const float dy = std::fabs(y - size_ * 0.5f);
     return dy >= inner ? 0 : static_cast<int>(std::sqrt(inner * inner - dy * dy));
 }
@@ -242,7 +250,7 @@ int ParticleOrb::RimInset(int y) const {
 void ParticleOrb::Clear() {
     for (int y = drawn_.y1; y <= drawn_.y2; ++y) {
         uint16_t* row = pixels_ + y * size_;
-        const int inset = was_rim_only_ ? RimInset(y) : 0;
+        const int inset = was_rim_only_ ? RimInset(y, was_rim_inner_) : 0;
         if (inset == 0) {
             std::memset(row + drawn_.x1, 0, (drawn_.x2 - drawn_.x1 + 1) * sizeof(uint16_t));
         } else {
@@ -263,9 +271,10 @@ void ParticleOrb::ForEachDirty(const std::function<void(int, int, int, int)>& re
     }
     // Bands that follow the circle. Few enough to fit LVGL's list of 32 areas.
     constexpr int kBands = 12;
+    const float inner = std::min(rim_inner_, was_rim_inner_);
     for (int i = 0; i < kBands; ++i) {
         const int y1 = size_ * i / kBands, y2 = size_ * (i + 1) / kBands - 1;
-        const int inset = std::min(RimInset(y1), RimInset(y2));
+        const int inset = std::min(RimInset(y1, inner), RimInset(y2, inner));
         if (inset == 0) {
             report(0, y1, size_ - 1, y2);
         } else {
@@ -305,6 +314,10 @@ void ParticleOrb::Step(float dt) {
     // Fast attack and slower release read as speech rather than flicker.
     const float target = Clamp01(level_target_);
     level_ = Approach(level_, target, target > level_ ? 22.0f : 7.0f, dt);
+    for (history_age_ += dt; history_age_ >= kHistoryStep; history_age_ -= kHistoryStep) {
+        std::copy_backward(history_, history_ + kHistory - 1, history_ + kHistory);
+        history_[0] = arcs_ == Arcs::kMicOn ? level_ : 0.0f;
+    }
     fill_mix_ = Approach(fill_mix_, fill_target_ >= 0 ? 1.0f : 0.0f, 6.0f, dt);
     if (fill_target_ >= 0) {
         fill_ = Approach(std::max(0.0f, fill_), fill_target_, 6.0f, dt);
@@ -342,6 +355,7 @@ void ParticleOrb::Step(float dt) {
     ring_spin_ += dt * 0.05f * (1.0f - std::max(fill_mix_, shares_mix_));
 
     was_rim_only_ = rim_only_;
+    was_rim_inner_ = rim_inner_;
     Clear();
     const Box erased = drawn_;
     drawn_ = {0, 0, -1, -1};
@@ -350,6 +364,8 @@ void ParticleOrb::Step(float dt) {
     if (rim_only_) {
         gather_ = 0;
     }
+    const float mic_mix = arcs_ == Arcs::kMicOn ? shares_mix_ : 0.0f;
+    rim_inner_ = mic_mix > 0.01f ? kRimInnerMic : kRimInner;
     const bool half = gather_ > 0.004f;
     const bool switched = half != (size_ != full_size_);
     if (switched) {
@@ -412,8 +428,16 @@ void ParticleOrb::Step(float dt) {
         const float fraction = (i + 0.5f) / kCount;
         const float angle = fraction * 2 * kPi + ring_spin_ - kPi / 2;
         const float drift = Sin(time_ * 0.9f + p.phase);
-        const float ring_radius =
-            (164.0f + p.jitter * 5.0f * (1.0f - 0.5f * fill_mix_) + drift * 2.0f) * scale;
+        // What the microphone heard, travelling from the top down both sides.
+        float heard = 0;
+        if (mic_mix > 0.01f) {
+            const float along = 2.0f * std::min(fraction, 1.0f - fraction);
+            heard = mic_mix * Heard(along * 1.0f) * (1.0f - 0.35f * along);
+        }
+        const float thrown = heard * (15.0f + 12.0f * p.jitter + 10.0f * Sin(p.phase * 5.0f));
+        const float ring_radius = (164.0f + p.jitter * 5.0f * (1.0f - 0.5f * fill_mix_) +
+                                   drift * 2.0f - std::max(0.0f, thrown)) *
+                                  scale;
         const float ring_x = center + Sin(angle + kPi / 2) * ring_radius;
         const float ring_y = center + Sin(angle) * ring_radius;
 
@@ -446,7 +470,7 @@ void ParticleOrb::Step(float dt) {
         if (shares_mix_ > 0.01f) {
             float share_glow = 0;
             ArcStyle(fraction, drift, share_tint, share_glow);
-            ring_glow += (share_glow - ring_glow) * shares_mix_;
+            ring_glow += (share_glow - ring_glow) * shares_mix_ + 0.70f * heard;
         }
         const float sphere_glow =
             (0.22f + 0.95f * depth * depth) * (0.75f + 0.45f * level_) * (1.0f + 0.35f * p.jitter);
@@ -458,7 +482,7 @@ void ParticleOrb::Step(float dt) {
         }
 
         const float sphere_size = 1.6f + 1.9f * depth + 1.0f * level_ * depth;
-        const float ring_size = 2.5f + 1.0f * p.jitter;
+        const float ring_size = 2.5f + 1.0f * p.jitter + 1.2f * heard;
         const int size = std::clamp(
             static_cast<int>(std::lround((ring_size + (sphere_size - ring_size) * ease) * scale)),
             kMinRadius, kMaxRadius);

@@ -25,8 +25,8 @@ public:
     void SetRingShares(float waiting, float doing, float stuck);
     // Three equal arcs, each lit up to its fraction: processor, memory and graphics load.
     void SetRingGauges(float a, float b, float c);
-    // The whole ring in one colour: grey when the microphone is off, green and moving with the
-    // level when it is on.
+    // The whole ring in one colour. Grey when the microphone is off. Green when it is on, and what
+    // it hears runs down both sides from the top, throwing the particles inwards as it passes.
     void SetRingMic(bool on);
     // Dims the middle of the scene so that text on top stays readable: half height of the text
     // block in pixels, 0 to lift the veil.
@@ -44,6 +44,10 @@ private:
     static constexpr int kCount = 560;
     static constexpr int kMinRadius = 1;
     static constexpr int kMaxRadius = 6;
+    static constexpr float kRimInner = 148;
+    static constexpr float kRimInnerMic = 112;
+    static constexpr int kHistory = 40;
+    static constexpr float kHistoryStep = 0.03f;  // seconds
 
     struct Color {
         float r, g, b;
@@ -66,7 +70,7 @@ private:
     };
     Glow MakeGlow(float cx, float cy, float radius, const Color& color, float strength) const;
     void DrawGlows(const Glow* glows, int count);
-    int RimInset(int y) const;
+    int RimInset(int y, float inner) const;
     void Clear();
     void DrawParticle(float x, float y, int radius, const Color& color, float strength);
 
@@ -87,6 +91,9 @@ private:
     // Drawn by the last frame, and by the one before it, which has to be erased.
     Box drawn_ = {0, 0, -1, -1};
     Box dirty_ = {0, 0, -1, -1};
+    // Radius on the 360 px panel inside of which the ring draws nothing: this frame, last frame.
+    float rim_inner_ = kRimInner;
+    float was_rim_inner_ = kRimInner;
     bool rim_only_ = false;
     bool was_rim_only_ = false;
 
@@ -97,6 +104,10 @@ private:
     float gather_ = 0;  // 0 ring, 1 sphere
     float level_ = 0;
     float level_target_ = 0;
+    // Loudness of the last moments, newest first, for the ring of the microphone.
+    float Heard(float seconds_ago) const;
+    float history_[kHistory] = {};
+    float history_age_ = 0;
     float fill_ = -1;
     float fill_target_ = -1;
     float fill_mix_ = 0;
