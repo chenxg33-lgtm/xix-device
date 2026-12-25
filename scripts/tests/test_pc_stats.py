@@ -78,7 +78,9 @@ class PcStatsTest(unittest.TestCase):
             time.sleep(0.05)
             link.send(b"b", 102.0)
             self.assertEqual(link.display[1], ("127.0.0.1", port))
-            self.assertEqual(display.recv(64), b"b")
+            # Windows also delivers the broadcast to a loopback address.
+            received = display.recv(64)
+            self.assertEqual(display.recv(64) if received == b"a" else received, b"b")
             link.send(b"c", 102.0 + pc_stats.LOST_AFTER + 1)
             self.assertIsNone(link.display)
         sock.close()

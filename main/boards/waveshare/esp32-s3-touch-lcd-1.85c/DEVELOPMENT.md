@@ -10,7 +10,7 @@
 python scripts/build.py waveshare/esp32-s3-touch-lcd-1.85c --name esp32-s3-touch-lcd-1.85c-desk-v1 --language zh-CN --wake-word "custom:ni hao ai rui si=你好艾瑞斯;ai rui si=艾瑞斯;ai ri si=艾瑞斯;ai rui shi=艾瑞斯"
 ```
 
-之后只改代码时用 `idf.py build`，新增过文件先跑 `idf.py reconfigure`。
+之后只改代码时用 `idf.py build`，新增过文件或改过 Kconfig 先跑 `idf.py reconfigure`。
 
 - 先设 `CMAKE_NINJA_FORCE_RESPONSE_FILE=ON` 和 `PYTHONUTF8=1`，否则 Windows 上可能因命令行过长或中文编码失败。
 - 唤醒词和门槛从资源包读取，改了要连资源包（0x800000）一起刷。
