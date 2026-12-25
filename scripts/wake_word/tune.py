@@ -183,8 +183,9 @@ def tune(layers, base, names, others, rooms, progress=lambda share: True, rounds
     def judge(layers_now):
         last = Head(layers_now)
         heard, scores = last(check).max(axis=1), last(stream)
-        # As easy to wake as possible with at most one false alarm in the hours of speech.
-        choices = np.arange(1, 12, 0.25)
+        # As easy to wake as possible with at most one false alarm in the hours of speech and noise,
+        # and never so easy that sounds not heard here would do.
+        choices = np.arange(4, 12, 0.25)
         threshold = next((float(t) for t in choices if alarms(scores, t) <= 1), 12.0)
         return {"threshold": threshold, "found": float((heard > threshold).mean()),
                 "alarms": alarms(scores, threshold), "hours": round(hours, 2)}
