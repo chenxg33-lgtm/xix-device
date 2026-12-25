@@ -44,18 +44,18 @@ class PcStatsTest(unittest.TestCase):
         played = lambda: [block[0] for block in output.blocks]  # noqa: E731
         mic.packet(b"noise", 0.0)
         mic.packet(packet(7), 0.0)
-        self.assertEqual(played(), [0, 0, 0, 0, 7])
+        self.assertEqual(played(), [0] * mic.LEAD + [7])
         output.left = 4
         mic.packet(packet(8), 0.02)
         mic.packet(packet(8), 0.03)  # repeated
         mic.packet(packet(10), 0.04)  # one lost
-        self.assertEqual(played()[5:], [8, 0, 10])
+        self.assertEqual(played()[mic.LEAD + 1:], [8, 0, 10])
         output.left = mic.LIMIT
         mic.packet(packet(11), 0.06)
-        self.assertEqual(len(output.blocks), 8)
+        self.assertEqual(len(output.blocks), mic.LEAD + 4)
         output.left = 4
         mic.packet(packet(1), 3.0)  # the display restarted
-        self.assertEqual(played()[8:], [1])
+        self.assertEqual(played()[mic.LEAD + 4:], [1])
         mic.tick(4.0)
         self.assertFalse(output.closed)
         mic.tick(5.5)

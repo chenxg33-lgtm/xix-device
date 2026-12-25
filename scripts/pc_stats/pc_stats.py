@@ -135,8 +135,8 @@ def introduction(cable, name):
 class MicPlayer:
     """Turns numbered packets into a steady stream for an output of 20 ms blocks."""
 
-    LEAD = 4  # blocks of silence that hide uneven arrival
-    LIMIT = 15  # more than this waiting is delay; the two clocks drift apart slowly
+    LEAD = 8  # blocks of silence that hide uneven arrival over Wi-Fi
+    LIMIT = 25  # more than this waiting is delay; the two clocks drift apart slowly
     SILENCE = bytes(MIC_BYTES)
 
     def __init__(self, output):
