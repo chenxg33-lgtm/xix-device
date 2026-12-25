@@ -257,8 +257,8 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
             // Tells "did not hear" from "heard but did not match" when tuning the threshold.
             if (window_peak_ >= 800) {
                 const esp_mn_results_t* heard = multinet_->get_results(multinet_model_data_);
-                ESP_LOGI(TAG, "No wake word in window, input peak %d, heard=\"%s\" num=%d prob=%f", window_peak_,
-                         heard->string, heard->num, heard->num > 0 ? heard->prob[0] : 0.0f);
+                ESP_LOGI(TAG, "No wake word in window, input peak %d, heard=\"%s\" raw=\"%s\" num=%d prob=%f", window_peak_,
+                         heard->string, heard->raw_string, heard->num, heard->num > 0 ? heard->prob[0] : 0.0f);
             }
             window_peak_ = 0;
             multinet_->clean(multinet_model_data_);
