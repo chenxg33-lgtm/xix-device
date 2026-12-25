@@ -946,6 +946,16 @@ choice DISPLAY_ESP32S3_TOUCH_LCD_1_85C
         bool "version 2.0"
 endchoice
 
+config USE_DESK_DISPLAY
+    bool "Desk companion screens (clock, to-dos, project progress)"
+    depends on BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_1_85C
+    select LV_USE_QRCODE
+    default n
+    help
+        Show a clock, to-dos and project progress while idle, and a large
+        conversation view while talking. Data comes from the "desk" endpoint
+        next to the configured OTA address.
+
 
 choice DISPLAY_STYLE
     prompt "Select display style"
@@ -1025,22 +1035,44 @@ config CUSTOM_WAKE_WORD
     default "xiao tu dou"
     depends on USE_CUSTOM_WAKE_WORD
     help
-        Custom Wake Word, use pinyin for Chinese, separated by spaces
+        Custom Wake Word, use pinyin for Chinese, separated by spaces.
+        Separate several wake words with semicolons.
 
 config CUSTOM_WAKE_WORD_DISPLAY
     string "Custom Wake Word Display"
     default "小土豆"
     depends on USE_CUSTOM_WAKE_WORD
     help
-        Greeting sent to the server after wake word detection
+        Greeting sent to the server after wake word detection.
+        One text per wake word, separated by semicolons.
 
 config CUSTOM_WAKE_WORD_THRESHOLD
     int "Custom Wake Word Threshold (%)"
+    default 8 if USE_DESK_DISPLAY
     default 20
     range 1 99
     depends on USE_CUSTOM_WAKE_WORD
     help
         Custom Wake Word Threshold, range 1-99, the smaller the more sensitive, default 20
+
+config CUSTOM_WAKE_WORD_DURATION_MS
+    int "Custom Wake Word Window (ms)"
+    default 6000 if USE_DESK_DISPLAY
+    default 3000
+    range 1000 10000
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        How much speech is matched at a time. A longer window cuts fewer wake words in two.
+
+config BUILTIN_WAKE_NET
+    bool "Wake Word Network of the Board"
+    default y if USE_DESK_DISPLAY
+    default n
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        Recognize one name with the small network in wake_word.xwn in the board's folder, trained
+        by scripts/wake_word, instead of MultiNet. The name on the screen is the last entry of
+        Custom Wake Word Display.
 
 config SEND_WAKE_WORD_DATA
     bool "Send Wake Word Data"
@@ -1048,6 +1080,15 @@ config SEND_WAKE_WORD_DATA
     depends on USE_AFE_WAKE_WORD || USE_CUSTOM_WAKE_WORD
     help
         Send wake word data to the server as the first message of the conversation and wait for response
+
+config CAPTURE_WHILE_CONNECTING
+    bool "Capture Speech While Connecting"
+    default y if USE_DESK_DISPLAY
+    default n
+    help
+        Start recording as soon as the conversation is started, and send what was said once the
+        server is connected. A chime answers the wake word at once and the server is not told
+        about it, so it does not talk over what follows the wake word.
 
 config WAKE_WORD_DETECTION_IN_LISTENING
     bool "Enable Wake Word Detection in Listening Mode"

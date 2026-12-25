@@ -261,7 +261,8 @@ void Application::Run() {
             protocol_->ProcessPending();
         }
 
-        if (bits & MAIN_EVENT_SEND_AUDIO) {
+        // While connecting, captured speech stays queued until the server can take it.
+        if ((bits & MAIN_EVENT_SEND_AUDIO) && GetDeviceState() != kDeviceStateConnecting) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     // Drop the remaining packets. Leaving them in the queue would
@@ -845,6 +846,7 @@ void Application::HandleToggleChatEvent() {
         ListeningMode mode = GetDefaultListeningMode();
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
+            StartCaptureWhileConnecting();
             // Schedule to let the state change be processed first (UI update)
             Schedule([this, mode]() { ContinueOpenAudioChannel(mode); });
             return;
@@ -876,6 +878,32 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
         }
     }
 
+    SendCaptureAndListen(mode);
+}
+
+void Application::StartCaptureWhileConnecting() {
+#if CONFIG_CAPTURE_WHILE_CONNECTING
+    while (audio_service_.PopPacketFromSendQueue())
+        ;
+    audio_service_.EnableVoiceProcessing(true);
+    ConfigureWakeWordForListening();
+    // After EnableVoiceProcessing, which clears the playback queue
+    audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+    ESP_LOGI(TAG, "Capturing while connecting");
+#endif
+}
+
+void Application::SendCaptureAndListen(ListeningMode mode) {
+#if CONFIG_CAPTURE_WHILE_CONNECTING
+    if (audio_service_.IsAudioProcessorRunning()) {
+        // The listening state handler leaves a running processor alone, so say it here.
+        // The server clears its audio on this message: it has to go before the speech.
+        protocol_->SendStartListening(mode);
+        SetListeningMode(mode);
+        xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
+        return;
+    }
+#endif
     SetListeningMode(mode);
 }
 
@@ -940,12 +968,17 @@ void Application::HandleWakeWordDetectedEvent() {
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
+    if (ignore_wake_word_) {
+        // Detection stops itself after every hit.
+        audio_service_.EnableWakeWordDetection(true);
+        return;
+    }
 
     if (state == kDeviceStateIdle) {
-        BeginWakeWordInvoke(wake_word);
+        BeginWakeWordInvoke(wake_word, true);
     } else if (state == kDeviceStateNotifying) {
         StopNotification();
-        BeginWakeWordInvoke(wake_word);
+        BeginWakeWordInvoke(wake_word, true);
     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
         AbortSpeaking(kAbortReasonWakeWordDetected);
         // Clear send queue to avoid sending residues to server
@@ -969,9 +1002,11 @@ void Application::HandleWakeWordDetectedEvent() {
     }
 }
 
-void Application::BeginWakeWordInvoke(const std::string& wake_word) {
+void Application::BeginWakeWordInvoke(const std::string& wake_word, bool spoken) {
     // Must run in the main task with the device in idle state
+#if !CONFIG_CAPTURE_WHILE_CONNECTING
     audio_service_.EncodeWakeWord();
+#endif
 
     // Always pass through the connecting state, even if the audio channel is
     // already opened. ContinueWakeWordInvoke() rejects any other state, so
@@ -983,6 +1018,9 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word) {
         return;
     }
 
+    if (spoken) {
+        StartCaptureWhileConnecting();
+    }
     if (!protocol_->IsAudioChannelOpened()) {
         // Schedule to let the state change be processed first (UI update),
         // then continue with OpenAudioChannel which may block for ~1 second
@@ -1014,7 +1052,13 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     }
 
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
-#if CONFIG_SEND_WAKE_WORD_DATA
+#if CONFIG_CAPTURE_WHILE_CONNECTING
+    if (!audio_service_.IsAudioProcessorRunning()) {
+        // Not spoken: a question picked on the screen, which the server is to answer.
+        protocol_->SendWakeWordDetected(wake_word);
+    }
+    SendCaptureAndListen(GetDefaultListeningMode());
+#elif CONFIG_SEND_WAKE_WORD_DATA
     // Encode and send the wake word data to the server
     while (auto packet = audio_service_.PopWakeWordPacket()) {
         protocol_->SendAudio(std::move(packet));
@@ -1382,14 +1426,14 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
         // callbacks), so schedule the invocation instead of running it here
         Schedule([this, wake_word]() {
             if (GetDeviceState() == kDeviceStateIdle) {
-                BeginWakeWordInvoke(wake_word);
+                BeginWakeWordInvoke(wake_word, false);
             }
         });
     } else if (state == kDeviceStateNotifying) {
         Schedule([this, wake_word]() {
             if (GetDeviceState() == kDeviceStateNotifying) {
                 StopNotification();
-                BeginWakeWordInvoke(wake_word);
+                BeginWakeWordInvoke(wake_word, false);
             }
         });
     } else if (state == kDeviceStateSpeaking) {

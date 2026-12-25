@@ -34,6 +34,7 @@ _WAKE_WORD_TARGETS = (
     "esp32p4",
     "esp32s31",
 )
+_CUSTOM_WAKE_WORD_PREFIX = "custom:"
 _WAKE_WORD_MODEL_PATTERN = re.compile(r"^wn9[sl]?_[a-z0-9_]+$")
 _ESP_SR_KCONFIG = Path(
     "managed_components/espressif__esp-sr/Kconfig.projbuild"
@@ -325,11 +326,50 @@ def _board_supports_wake_word(
     return assignments.get("CONFIG_SPIRAM") == "y"
 
 
+def _custom_wake_word_sdkconfig_options(
+    wake_word: str,
+    target: str,
+) -> tuple[str, list[str], list[str]]:
+    """Map 'custom:<pinyin>=<text>[;<pinyin>=<text>]' to MultiNet Kconfig options."""
+    if target not in _AFE_WAKE_WORD_TARGETS:
+        raise ValueError(f"Custom wake words are not supported for target {target}")
+    phrases = []
+    for item in wake_word[len(_CUSTOM_WAKE_WORD_PREFIX):].split(";"):
+        pinyin, separator, text = (part.strip() for part in item.partition("="))
+        if (
+            not separator
+            or not re.fullmatch(r"[a-z]+( [a-z]+)*", pinyin)
+            or not text
+            or re.search(r'["\\=;]', text)
+        ):
+            raise ValueError(
+                f"Invalid custom wake word {item!r}. "
+                "Use 'custom:<pinyin>=<text>', for example 'custom:ni hao xiao zhi=你好小智'."
+            )
+        phrases.append((pinyin, text))
+    options = [
+        "CONFIG_WAKE_WORD_DISABLED=n",
+        "CONFIG_USE_ESP_WAKE_WORD=n",
+        "CONFIG_USE_AFE_WAKE_WORD=n",
+        "CONFIG_USE_CUSTOM_WAKE_WORD=y",
+        f'CONFIG_CUSTOM_WAKE_WORD="{";".join(pinyin for pinyin, _ in phrases)}"',
+        f'CONFIG_CUSTOM_WAKE_WORD_DISPLAY="{";".join(text for _, text in phrases)}"',
+        "CONFIG_SR_MN_CN_MULTINET7_QUANT=y",
+    ]
+    return (
+        wake_word,
+        options,
+        ["CONFIG_USE_CUSTOM_WAKE_WORD", "CONFIG_SR_MN_CN_MULTINET7_QUANT"],
+    )
+
+
 def _wake_word_sdkconfig_options(
     wake_word: str,
     target: str,
 ) -> tuple[str, list[str], list[str]]:
     """Map a wake-word model to implementation and model Kconfig options."""
+    if wake_word.startswith(_CUSTOM_WAKE_WORD_PREFIX):
+        return _custom_wake_word_sdkconfig_options(wake_word, target)
     normalized = wake_word.strip().casefold().replace("-", "_")
     if normalized == "nihaoxiaozhi":
         normalized = (
@@ -1815,7 +1855,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         help=(
             "Wake-word model (for example wn9_jarvis_tts), "
             "'nihaoxiaozhi', 'hiesp', or 'disabled'. Defaults to nihaoxiaozhi "
-            "for zh-CN/zh-TW and hiesp otherwise; disabled on unsupported boards"
+            "for zh-CN/zh-TW and hiesp otherwise; disabled on unsupported boards. "
+            "Use 'custom:<pinyin>=<text>;...' for your own Chinese phrases"
         ),
     )
     parser.add_argument(

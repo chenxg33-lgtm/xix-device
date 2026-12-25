@@ -34,10 +34,10 @@ void Backlight::RestoreBrightness() {
     Settings settings("display");  
     int saved_brightness = settings.GetInt("brightness", 75);
     
-    // 检查亮度值是否为0或过小，设置默认值
+    // 存的值为 0 说明没有有效设置，用和未设置时一样的默认亮度
     if (saved_brightness <= 0) {
-        ESP_LOGW(TAG, "Brightness value (%d) is too small, setting to default (10)", saved_brightness);
-        saved_brightness = 10;  // 设置一个较低的默认值
+        ESP_LOGW(TAG, "Invalid saved brightness (%d), using 75", saved_brightness);
+        saved_brightness = 75;
     }
     
     SetBrightness(saved_brightness);
@@ -48,7 +48,7 @@ void Backlight::SetBrightness(uint8_t brightness, bool permanent) {
         brightness = 100;
     }
 
-    if (brightness_ == brightness) {
+    if (brightness_ == brightness && target_brightness_ == brightness) {
         return;
     }
 

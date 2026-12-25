@@ -18,6 +18,7 @@
 
 #include "audio_codec.h"
 #include "wake_word.h"
+#include "wake_net.h"
 #include "wake_word_audio_cache.h"
 
 class CustomWakeWord : public WakeWord {
@@ -70,6 +71,32 @@ private:
     std::mutex wake_word_mutex_;
     std::condition_variable wake_word_cv_;
 
+    // Recent input peak, used to bring quiet speech up to the level MultiNet expects.
+    int input_peak_ = 0;
+
+    // The last blocks before the current one, already normalized.
+    static constexpr int kLeadInChunks = 8;  // about 0.25 s
+    std::vector<int16_t> lead_in_;
+    float noise_level_ = 0;
+    int quiet_chunks_ = 0;
+    static constexpr int kKeepWindowChunks = 94;  // about 3 s
+    static constexpr int kNameChunks = 63;        // about 2 s
+    int window_chunks_ = 0;       // since matching last started afresh
+    int chunks_since_start_ = 0;  // since speech last started
+
+    // The network trained for one name. When there is one, MultiNet is not loaded at all.
+    WakeNet net_;
+    std::vector<uint8_t> net_model_;
+    uint32_t net_revision_ = 0;
+    float net_best_ = 0;  // highest score since the last report
+    Loudness loudness_;
+    bool too_quiet_ = false;  // the current sound was already reported as not loud enough
+    int net_steps_ = 0;
+    bool LoadNet();
+    void FeedNet();
+
+    bool SpeechStarts(const int16_t* data, int samples);
+    void NormalizeLevel(int16_t* data, int samples);
     void FeedSamples(const int16_t* data, size_t samples, bool mono);
     void ParseWakenetModelConfig();
 };

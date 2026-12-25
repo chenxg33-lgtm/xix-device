@@ -475,7 +475,11 @@ elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_RGB_MATRIX)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_32)
 elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_1_85C)
     set(BOARD_DIR "waveshare/esp32-s3-touch-lcd-1.85c")
-    set(BUILTIN_TEXT_FONT font_noto_sans_basic_16_4)
+    if(CONFIG_USE_DESK_DISPLAY)
+        set(BUILTIN_TEXT_FONT font_noto_sans_basic_30_4)
+    else()
+        set(BUILTIN_TEXT_FONT font_noto_sans_basic_16_4)
+    endif()
     set(BUILTIN_ICON_FONT font_material_symbols_16_4)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
 elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_1_85B)
@@ -1008,11 +1012,29 @@ file(GLOB BOARD_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/*.c
 )
 list(APPEND SOURCES ${BOARD_SOURCES})
+if(CONFIG_USE_DESK_DISPLAY)
+    # Drawn in software for every frame; the rest of the firmware stays optimized for size.
+    set_source_files_properties(
+        "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/particle_orb.cc"
+        PROPERTIES COMPILE_OPTIONS "-O2"
+    )
+    if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+        idf_component_get_property(lvgl_lib lvgl__lvgl COMPONENT_LIB)
+        target_compile_options(${lvgl_lib} PRIVATE -O2)
+        # TinyUSB is configured by the application.
+        idf_component_get_property(tusb_lib espressif__tinyusb COMPONENT_LIB)
+        target_include_directories(${tusb_lib} PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/tinyusb_config")
+    endif()
+endif()
 
 # Select one audio engine for each chip family
 if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4 OR CONFIG_IDF_TARGET_ESP32S31)
     list(APPEND SOURCES "audio/engines/afe_audio_engine.cc")
     list(APPEND SOURCES "audio/wake_words/custom_wake_word.cc")
+    list(APPEND SOURCES "audio/wake_words/wake_model_store.cc")
+    list(APPEND SOURCES "audio/wake_words/wake_net.cc")
+    set_source_files_properties("audio/wake_words/wake_net.cc" PROPERTIES COMPILE_OPTIONS "-O2")
     list(APPEND SOURCES "audio/wake_words/wake_word_audio_cache.cc")
 else()
     list(APPEND SOURCES "audio/engines/lite_audio_engine.cc")
@@ -1174,6 +1196,9 @@ if(CONFIG_IDF_TARGET_ESP32S3)
 endif()
 
 set(MAIN_PRIV_REQUIRES_EXTRA "")
+if(CONFIG_USE_DESK_DISPLAY)
+    list(APPEND MAIN_PRIV_REQUIRES_EXTRA espressif__tinyusb)
+endif()
 if(CONFIG_XIAOZHI_NETWORK_ETHERNET AND CONFIG_XIAOZHI_ETH_PHY_IP101)
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA espressif__ip101)
 endif()
@@ -1205,8 +1230,11 @@ endif()
 if(IDF_TARGET STREQUAL "esp32s3")
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA esp_driver_usb_serial_jtag)
 endif()
+if(CONFIG_BUILTIN_WAKE_NET)
+    set(WAKE_NET_FILE "boards/${BOARD_DIR}/wake_word.xwn")
+endif()
 idf_component_register(SRCS ${SOURCES}
-                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS}
+                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS} ${WAKE_NET_FILE}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
                     WHOLE_ARCHIVE
                     PRIV_REQUIRES

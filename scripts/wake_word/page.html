@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>训练唤醒词</title>
+<style>
+  :root { --bg: #f6f6f4; --card: #fff; --text: #1d2126; --soft: #646c77; --line: #e2e3e0; --go: #14804a; --bad: #b3372b; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #131518; --card: #1c1f24; --text: #eceef1; --soft: #9aa3b0; --line: #2e333a; --go: #4fcf8b; --bad: #f08476; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 "Microsoft YaHei UI", system-ui, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 60px; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  h2 { font-size: 18px; margin: 0 0 8px; }
+  p { margin: 0 0 12px; }
+  .soft { color: var(--soft); }
+  .good { color: var(--go); }
+  .bad { color: var(--bad); }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin-top: 16px; }
+  button { font: inherit; min-height: 44px; padding: 0 18px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; }
+  button.main { background: var(--text); color: var(--bg); border-color: var(--text); }
+  button:disabled { opacity: .4; cursor: default; }
+  button:focus-visible, input:focus-visible { outline: 3px solid var(--go); outline-offset: 2px; }
+  input { font: inherit; min-height: 44px; padding: 0 12px; width: 9em; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .item { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; border-top: 1px solid var(--line); padding: 10px 0; }
+  .bar { height: 10px; border-radius: 5px; background: var(--line); overflow: hidden; margin: 12px 0; }
+  .bar i { display: block; height: 100%; width: 0; background: var(--go); }
+  #people:not(:empty) { margin-top: 14px; }
+  #stage { position: fixed; inset: 0; background: #0b0c0e; color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 24px; text-align: center; }
+  #stage[hidden] { display: none; }
+  #head { font-size: clamp(56px, 15vw, 190px); font-weight: 700; line-height: 1.15; color: #6d7480; }
+  #stage.go #head { color: #4fe39a; }
+  #hint { font-size: clamp(20px, 3.4vw, 40px); }
+  #note { font-size: clamp(20px, 3vw, 34px); color: #ffc061; min-height: 1.6em; }
+  #stage .bar { width: min(600px, 80vw); background: #2a2e34; }
+  #stage button { border-color: #59606b; }
+</style>
+<main>
+  <h1>训练「<span class="word"></span>」</h1>
+  <p class="soft">录音和训练都在这台电脑上，不会传出去。</p>
+  <p id="link"></p>
+  <p id="message" role="status"></p>
+
+  <section>
+    <h2>1. 录音</h2>
+    <p class="soft">每人念 28 遍名字，再随便聊一分钟，大约 4 分钟。家人也可以来录，要本人愿意。</p>
+    <div class="row">
+      <label>谁在录 <input id="who" maxlength="20" placeholder="名字"></label>
+      <button class="main" id="record">开始录音</button>
+    </div>
+    <div id="people"></div>
+  </section>
+
+  <section>
+    <h2>2. 训练</h2>
+    <p class="soft">用上面所有人的录音一起训练。</p>
+    <div class="row"><button class="main" id="train">开始训练</button><button id="stop-training" hidden>停止</button></div>
+    <div class="bar" id="train-bar" hidden><i></i></div>
+  </section>
+
+  <section>
+    <h2>3. 装到板子</h2>
+    <p class="soft" id="install-help">训练好的结果会列在这里。</p>
+    <div id="results"></div>
+  </section>
+</main>
+
+<div id="stage" hidden>
+  <div id="head"></div>
+  <div id="hint"></div>
+  <div id="note" role="status"></div>
+  <div class="bar"><i id="level"></i></div>
+  <div class="row"><span id="count"></span><button id="stop">停止</button></div>
+</div>
+
+<script>
+const token = location.hash.slice(1) || sessionStorage.token || "";
+sessionStorage.token = token;
+const $ = id => document.getElementById(id);
+const show = (id, on) => { $(id).hidden = !on; };
+const text = (id, value) => { if ($(id).textContent !== value) $(id).textContent = value; };
+
+async function call(action, body) {
+  await fetch("/api/" + action, { method: "POST", headers: { "X-Token": token }, body: JSON.stringify(body || {}) });
+  refresh();
+}
+function button(label, run, main) {
+  const made = document.createElement("button");
+  made.textContent = label;
+  if (main) made.className = "main";
+  made.onclick = run;
+  return made;
+}
+function item(lines, ...buttons) {
+  const made = document.createElement("div"), words = document.createElement("div"), row = document.createElement("div");
+  made.className = "item"; row.className = "row";
+  for (const [line, kind] of lines) {
+    const part = document.createElement("div");
+    part.textContent = line; part.className = kind || ""; words.append(part);
+  }
+  row.append(...buttons); made.append(words, row);
+  return made;
+}
+// Lists are only rebuilt when they change, or a click could land on a button that is just gone.
+const shown = {};
+function list(id, value, build) {
+  const now = JSON.stringify(value);
+  if (shown[id] !== now) { shown[id] = now; $(id).replaceChildren(...build()); }
+}
+const percent = value => Math.round(value * 100) + "%";
+
+function drawResults(state) {
+  const install = state.install;
+  list("results", [state.results, install.state, install.percent, install.id], () => state.results.map(result => {
+    const names = result.who.map(person => person.who).join("、");
+    const lines = [
+      [result.when + "，" + names],
+      ["没参加训练的录音，认出 " + percent(result.after.found) + "（自带的是 " + percent(result.before.found) + "）", result.good ? "good" : "bad"],
+      [result.after.hours + " 小时普通说话，误醒 " + result.after.alarms + " 次", "soft"],
+    ];
+    if (!result.good) lines.push(["不比自带的好，建议别装，再录一遍试试", "bad"]);
+    const mine = install.id === result.id;
+    if (mine && install.state === "offered") {
+      lines.push(["去板子上点：设置，左右滑到「唤醒词」，点一下", "good"]);
+      return item(lines, button("取消", () => call("withdraw")));
+    }
+    if (mine && install.state === "sending") return item([...lines, ["正在装 " + install.percent + "%", "good"]]);
+    if (mine && install.state === "done") lines.push(["装好了，喊一声试试。想退回，在板子同一页点两下", "good"]);
+    if (mine && install.state === "failed") lines.push(["没装上，再点一次", "bad"]);
+    return item(lines, button("装到板子", () => call("install", { id: result.id }), result.good));
+  }));
+  text("install-help", state.results.length ? "装上之前要在板子上点一下，旧的会留着，随时能退回。" : "训练好的结果会列在这里。");
+}
+
+function drawStage(state) {
+  const now = state.session;
+  show("stage", Boolean(now));
+  if (!now) return;
+  $("level").style.width = state.level + "%";
+  text("count", now.saved + " / " + now.total);
+  if (!state.mic) {
+    $("stage").className = "";
+    text("head", "打开麦克风");
+    text("hint", "在板子上滑到「电脑」，点进去，再点一下打开麦克风");
+    text("note", state.board ? "" : "还没连上板子");
+    return;
+  }
+  $("stage").className = now.go ? "go" : "";
+  text("head", now.go && now.left !== null ? now.head + " " + now.left : now.head);
+  text("hint", now.hint);
+  text("note", now.note);
+}
+
+async function refresh() {
+  let state;
+  try {
+    const answer = await fetch("/api/state", { headers: { "X-Token": token } });
+    if (!answer.ok) throw 0;
+    state = await answer.json();
+  } catch {
+    text("link", "程序已关闭，请重新双击图标打开。"); $("link").className = "bad";
+    show("stage", false);
+    return;
+  }
+  document.querySelectorAll(".word").forEach(part => { part.textContent = state.word; });
+  text("link", state.board ? "已连上板子" : "没连上板子：看看板子开着没有，和电脑在不在同一个 Wi-Fi");
+  $("link").className = state.board ? "good" : "bad";
+  text("message", state.message);
+  const training = state.training !== null, some = state.people.length > 0;
+  $("record").disabled = training || !state.board;
+  $("train").disabled = training || !some;
+  text("train", training ? "训练中 " + state.training + "%" : "开始训练");
+  show("stop-training", training); show("train-bar", training);
+  $("train-bar").firstElementChild.style.width = (state.training || 0) + "%";
+  list("people", state.people, () => state.people.map(person => item([[person.who + "，" + person.names + " 遍"]],
+    button("删掉", () => { if (confirm("删掉 " + person.who + " 的全部录音？")) call("forget", { who: person.who }); }))));
+  drawResults(state);
+  drawStage(state);
+}
+$("record").onclick = () => {
+  if (!$("who").value.trim()) { $("who").focus(); return; }
+  call("record", { who: $("who").value });
+};
+$("stop").onclick = () => call("stop");
+$("train").onclick = () => call("train");
+$("stop-training").onclick = () => call("stop-training");
+setInterval(refresh, 250);
+refresh();
+</script>
+</html>

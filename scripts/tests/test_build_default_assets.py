@@ -34,6 +34,17 @@ class BuildDefaultAssetsTest(unittest.TestCase):
                 {"charset": "common", "size": 20, "bpp": 4, "bundle": "noto-v1"},
             )
 
+    def test_custom_wake_words_are_paired_with_texts(self):
+        self.assertEqual(
+            BUILD.custom_wake_word_commands("ni hao ai rui si; ai rui si", "你好艾瑞斯;艾瑞斯"),
+            [
+                {"command": "ni hao ai rui si", "text": "你好艾瑞斯", "action": "wake"},
+                {"command": "ai rui si", "text": "艾瑞斯", "action": "wake"},
+            ],
+        )
+        with self.assertRaises(ValueError):
+            BUILD.custom_wake_word_commands("ai rui si;ni hao", "艾瑞斯")
+
     def test_text_font_requires_bundle(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):

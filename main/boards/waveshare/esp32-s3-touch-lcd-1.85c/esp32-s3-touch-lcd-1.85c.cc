@@ -2,11 +2,17 @@
 #include "codecs/no_audio_codec.h"
 #include "codecs/box_audio_codec.h"
 #include "display/lcd_display.h"
+#if CONFIG_USE_DESK_DISPLAY
+#include "desk_display.h"
+#endif
 #include "system_reset.h"
 #include "application.h"
 #include "button.h"
 #include "config.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <vector>
 #include <esp_log.h>
 #include "i2c_device.h"
 #include <driver/i2c_master.h>
@@ -211,6 +217,57 @@ static const st77916_lcd_init_cmd_t vendor_specific_init_new[] = {
     {0x29, (uint8_t []){0x00}, 1, 0},  
 };
 
+#ifdef CONFIG_VERSION_1_0
+#if CONFIG_USE_DESK_DISPLAY
+// Lets the particle animation follow the voice in both directions.
+class SimplexCodec : public NoAudioCodecSimplex {
+public:
+    using NoAudioCodecSimplex::NoAudioCodecSimplex;
+
+protected:
+    int Write(const int16_t* data, int samples) override {
+        DeskDisplay::FeedAudio(true, data, samples);
+        return NoAudioCodecSimplex::Write(data, samples);
+    }
+    int Read(int16_t* dest, int samples) override {
+        samples = ReadLimited(dest, samples);
+        DeskDisplay::FeedAudio(false, dest, samples);
+        return samples;
+    }
+
+private:
+    // Like the base class, but a loud voice close to the microphone is turned down instead of
+    // clipped: clipped speech is what the wake word engine recognizes worst.
+    int ReadLimited(int16_t* dest, int samples) {
+        constexpr float kCeiling = 26000;
+        raw_.resize(samples);
+        size_t bytes_read = 0;
+        if (i2s_channel_read(rx_handle_, raw_.data(), samples * sizeof(int32_t), &bytes_read,
+                             200) != ESP_OK) {
+            return 0;
+        }
+        samples = bytes_read / sizeof(int32_t);
+        int32_t peak = 1;
+        for (int i = 0; i < samples; ++i) {
+            raw_[i] >>= 12;
+            peak = std::max(peak, std::abs(raw_[i]));
+        }
+        // Turns down at once and recovers within about a second.
+        gain_ = std::min(gain_ + (1.0f - gain_) * samples / 8000.0f, kCeiling / peak);
+        for (int i = 0; i < samples; ++i) {
+            dest[i] = static_cast<int16_t>(raw_[i] * gain_);
+        }
+        return samples;
+    }
+
+    std::vector<int32_t> raw_;
+    float gain_ = 1.0f;
+};
+#else
+using SimplexCodec = NoAudioCodecSimplex;
+#endif
+#endif
+
 class CustomBoard : public WifiBoard {
 private:
     Button boot_button_;
@@ -350,8 +407,16 @@ private:
         esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
 
+#if CONFIG_USE_DESK_DISPLAY
+        auto desk = new DeskDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X,
+                                    DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y,
+                                    DISPLAY_SWAP_XY);
+        desk->StartTouch(i2c_bus_);
+        display_ = desk;
+#else
         display_ = new SpiLcdDisplay(panel_io, panel,
                                     DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+#endif
     }
 
     void InitializeButtons() {
@@ -378,7 +443,7 @@ public:
 
     #ifdef CONFIG_VERSION_1_0
     virtual AudioCodec* GetAudioCodec() override {
-        static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+        static SimplexCodec audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT, I2S_STD_SLOT_LEFT, AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN, I2S_STD_SLOT_RIGHT); // I2S_STD_SLOT_LEFT / I2S_STD_SLOT_RIGHT / I2S_STD_SLOT_BOTH
 
         return &audio_codec;
@@ -392,6 +457,14 @@ public:
             return &audio_codec;
     }
     #endif
+
+    // Lives on USB power. Wi-Fi modem sleep would only slow the first connection after a while.
+    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+#if CONFIG_USE_DESK_DISPLAY
+        level = PowerSaveLevel::PERFORMANCE;
+#endif
+        WifiBoard::SetPowerSaveLevel(level);
+    }
 
     virtual Display* GetDisplay() override {
         return display_;

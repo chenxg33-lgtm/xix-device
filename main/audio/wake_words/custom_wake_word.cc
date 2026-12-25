@@ -2,12 +2,15 @@
 #include "audio_service.h"
 #include "system_info.h"
 #include "assets.h"
+#include "wake_model_store.h"
 
 #include <esp_log.h>
 #include <esp_mn_iface.h>
 #include <esp_mn_models.h>
 #include <esp_mn_speech_commands.h>
 #include <cJSON.h>
+#include <algorithm>
+#include <cstdlib>
 
 #define TAG "CustomWakeWord"
 
@@ -99,6 +102,13 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
         ParseWakenetModelConfig();
     }
 
+    if (LoadNet()) {
+#if CONFIG_SEND_WAKE_WORD_DATA
+        wake_word_audio_cache_.Initialize(16000 * 2);
+#endif
+        return true;
+    }
+
     if (models_ == nullptr || models_->num == -1) {
         ESP_LOGE(TAG, "Failed to initialize wakenet model");
         return false;
@@ -141,7 +151,7 @@ void CustomWakeWord::OnWakeWordDetected(std::function<void(const std::string& wa
 
 std::vector<std::string> CustomWakeWord::GetWakeWords() const {
     std::vector<std::string> words;
-    if (multinet_model_data_ == nullptr) {
+    if (multinet_model_data_ == nullptr && !net_.loaded()) {
         return words;
     }
     for (const auto& command : commands_) {
@@ -150,6 +160,68 @@ std::vector<std::string> CustomWakeWord::GetWakeWords() const {
         }
     }
     return words;
+}
+
+bool CustomWakeWord::LoadNet() {
+    auto& store = WakeModelStore::GetInstance();
+    net_revision_ = store.revision();
+    auto model = store.Load();
+    // The network points into the model, so the old one goes first.
+    net_ = WakeNet();
+    net_model_ = std::move(model);
+    return !net_model_.empty() && net_.Load(net_model_.data(), net_model_.size());
+}
+
+// Uses up the input in whole frames. The input lock must be held.
+void CustomWakeWord::FeedNet() {
+    if (net_revision_ != WakeModelStore::GetInstance().revision()) {
+        LoadNet();
+    }
+    size_t at = 0;
+    for (; running_ && at + WakeNet::kHop <= input_buffer_.size(); at += WakeNet::kHop) {
+#if CONFIG_SEND_WAKE_WORD_DATA
+        wake_word_audio_cache_.Store(&input_buffer_[at], WakeNet::kHop);
+#endif
+        loudness_.Feed(&input_buffer_[at]);
+        float score;
+        if (!net_.Feed(&input_buffer_[at], &score)) {
+            continue;
+        }
+        net_best_ = std::max(net_best_, score);
+        if (++net_steps_ >= 250) {  // 10 s
+            // Tells names that were nearly recognized from sounds that were nothing like one.
+            if (net_best_ > 0) {
+                ESP_LOGI(TAG, "Closest sound in 10 s: %.1f of %.1f", net_best_, net_.threshold());
+            }
+            net_best_ = net_steps_ = 0;
+        }
+        if (score > net_.threshold()) {
+            const auto levels = loudness_.Measure();
+            if (!Loudness::Called(levels)) {
+                if (!too_quiet_) {
+                    ESP_LOGI(TAG, "Like the wake word, score %.1f, but too quiet: level %.0f, room %.0f",
+                             score, levels.sound, levels.room);
+                }
+                too_quiet_ = true;
+                continue;
+            }
+            ESP_LOGI(TAG, "Wake word heard, score %.1f of %.1f, level %.0f, room %.0f", score,
+                     net_.threshold(), levels.sound, levels.room);
+            running_ = false;
+            net_best_ = net_steps_ = 0;
+            last_detected_wake_word_ = commands_.empty() ? "" : commands_.back().text;
+            if (wake_word_detected_callback_) {
+                wake_word_detected_callback_(last_detected_wake_word_);
+            }
+        } else {
+            too_quiet_ = false;
+        }
+    }
+    if (running_) {
+        input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + at);
+    } else {
+        input_buffer_.clear();
+    }
 }
 
 void CustomWakeWord::Start() {
@@ -161,6 +233,9 @@ void CustomWakeWord::Stop() {
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     input_buffer_.clear();
+    lead_in_.clear();
+    window_chunks_ = 0;
+    net_.Reset();
 }
 
 void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
@@ -171,8 +246,51 @@ void CustomWakeWord::FeedMono(const int16_t* data, size_t samples) {
     FeedSamples(data, samples, true);
 }
 
+// True for the first block of speech after a pause.
+bool CustomWakeWord::SpeechStarts(const int16_t* data, int samples) {
+    constexpr int kPauseChunks = 12;  // about 0.4 s
+    int64_t sum = 0;
+    for (int i = 0; i < samples; i++) {
+        sum += std::abs(static_cast<int>(data[i]));
+    }
+    const float level = static_cast<float>(sum) / samples;
+    // Follows the quietest moments, and slowly gives in to lasting noise.
+    noise_level_ += (level - noise_level_) * (level < noise_level_ ? 0.3f : 0.01f);
+    if (level < std::max(noise_level_ * 3.0f, 120.0f)) {
+        quiet_chunks_ = std::min(quiet_chunks_ + 1, kPauseChunks);
+        return false;
+    }
+    const bool starts = quiet_chunks_ >= kPauseChunks;
+    quiet_chunks_ = 0;
+    if (!starts) {
+        return false;
+    }
+    // A match comes up to 3 s after the name. Small noises must not throw it away before that:
+    // the current window still has room for a name that started in its first half.
+    const bool room = window_chunks_ < kKeepWindowChunks;
+    const bool pending = chunks_since_start_ < kNameChunks;
+    chunks_since_start_ = 0;
+    return !room && !pending;
+}
+
+void CustomWakeWord::NormalizeLevel(int16_t* data, int samples) {
+    constexpr int kTargetPeak = 12000;
+    constexpr int kMaxGain = 8;
+    int peak = 0;
+    for (int i = 0; i < samples; i++) {
+        peak = std::max(peak, std::abs(static_cast<int>(data[i])));
+    }
+    // Rises at once and falls slowly (about 2 s), so the gain stays steady within a phrase.
+    input_peak_ = std::max(peak, input_peak_ - input_peak_ / 64);
+    const float gain =
+        std::clamp(static_cast<float>(kTargetPeak) / std::max(input_peak_, 1), 1.0f, static_cast<float>(kMaxGain));
+    for (int i = 0; i < samples; i++) {
+        data[i] = static_cast<int16_t>(data[i] * gain);
+    }
+}
+
 void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono) {
-    if (multinet_model_data_ == nullptr || data == nullptr || samples == 0) {
+    if ((multinet_model_data_ == nullptr && !net_.loaded()) || data == nullptr || samples == 0) {
         return;
     }
 
@@ -191,12 +309,33 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
         input_buffer_.insert(input_buffer_.end(), data, data + samples);
     }
     
+    if (net_.loaded()) {
+        FeedNet();
+        return;
+    }
+
     int chunksize = multinet_->get_samp_chunksize(multinet_model_data_);
     while (input_buffer_.size() >= chunksize) {
 #if CONFIG_SEND_WAKE_WORD_DATA
         wake_word_audio_cache_.Store(input_buffer_.data(), chunksize);
 #endif
 
+        if (SpeechStarts(input_buffer_.data(), chunksize)) {
+            // Matching works in fixed windows, and a name cut in two by the end of one is missed.
+            // Starting a window where speech starts, a little early, keeps the name whole.
+            window_chunks_ = 0;
+            multinet_->clean(multinet_model_data_);
+            for (size_t at = 0; at + chunksize <= lead_in_.size(); at += chunksize) {
+                multinet_->detect(multinet_model_data_, lead_in_.data() + at);
+            }
+        }
+        ++window_chunks_;
+        ++chunks_since_start_;
+        NormalizeLevel(input_buffer_.data(), chunksize);
+        lead_in_.insert(lead_in_.end(), input_buffer_.begin(), input_buffer_.begin() + chunksize);
+        if (lead_in_.size() > static_cast<size_t>(kLeadInChunks * chunksize)) {
+            lead_in_.erase(lead_in_.begin(), lead_in_.begin() + chunksize);
+        }
         esp_mn_state_t mn_state = multinet_->detect(multinet_model_data_, input_buffer_.data());
         
         if (mn_state == ESP_MN_STATE_DETECTED) {
@@ -216,9 +355,11 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
                 }
             }
             multinet_->clean(multinet_model_data_);
+            window_chunks_ = 0;
         } else if (mn_state == ESP_MN_STATE_TIMEOUT) {
             ESP_LOGD(TAG, "Command word detection timeout, cleaning state");
             multinet_->clean(multinet_model_data_);
+            window_chunks_ = 0;
         }
         
         if (!running_) {
@@ -229,6 +370,9 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
 }
 
 size_t CustomWakeWord::GetFeedSize() {
+    if (net_.loaded()) {
+        return WakeNet::kHop;
+    }
     if (multinet_model_data_ == nullptr) {
         return 0;
     }
