@@ -764,6 +764,20 @@ def read_custom_wake_word_from_sdkconfig(sdkconfig_path):
     return None
 
 
+def custom_wake_word_commands(wake_word, display):
+    """Pair up semicolon-separated pinyin phrases with their display texts."""
+    phrases = [item.strip() for item in wake_word.split(';')]
+    texts = [item.strip() for item in display.split(';')]
+    if len(phrases) != len(texts) or not all(phrases) or not all(texts):
+        raise ValueError(
+            "CUSTOM_WAKE_WORD and CUSTOM_WAKE_WORD_DISPLAY must list the same number of phrases"
+        )
+    return [
+        {"command": phrase, "text": text, "action": "wake"}
+        for phrase, text in zip(phrases, texts)
+    ]
+
+
 def get_language_from_multinet_models(multinet_models):
     """
     Determine language from multinet model names
@@ -1072,13 +1086,9 @@ def main():
             "language": language,
             "duration": 3000,  # Default duration in ms
             "threshold": custom_wake_word_config['threshold'],
-            "commands": [
-                {
-                    "command": custom_wake_word_config['wake_word'],
-                    "text": custom_wake_word_config['display'],
-                    "action": "wake"
-                }
-            ]
+            "commands": custom_wake_word_commands(
+                custom_wake_word_config['wake_word'], custom_wake_word_config['display']
+            ),
         }
         print(f"  custom wake word: {custom_wake_word_config['wake_word']} ({custom_wake_word_config['display']})")
         print(f"  wake word language: {language}")

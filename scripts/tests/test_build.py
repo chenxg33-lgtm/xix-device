@@ -1059,6 +1059,20 @@ class BuildOptionTests(unittest.TestCase):
                 self.assertEqual(model, expected)
                 self.assertIn(f"CONFIG_SR_WN_{expected.upper()}=y", options)
 
+    def test_custom_wake_words_select_multinet(self):
+        _, options, symbols = build._wake_word_sdkconfig_options(
+            "custom:ni hao ai rui si=你好艾瑞斯;ai rui si=艾瑞斯", "esp32s3"
+        )
+        self.assertIn("CONFIG_USE_CUSTOM_WAKE_WORD=y", options)
+        self.assertIn('CONFIG_CUSTOM_WAKE_WORD="ni hao ai rui si;ai rui si"', options)
+        self.assertIn('CONFIG_CUSTOM_WAKE_WORD_DISPLAY="你好艾瑞斯;艾瑞斯"', options)
+        self.assertIn("CONFIG_SR_MN_CN_MULTINET7_QUANT", symbols)
+        for invalid in ("custom:", "custom:ai rui si", "custom:Iris=艾瑞斯", 'custom:ai=a"b'):
+            with self.assertRaisesRegex(ValueError, "Invalid custom wake word"):
+                build._wake_word_sdkconfig_options(invalid, "esp32s3")
+        with self.assertRaisesRegex(ValueError, "not supported"):
+            build._wake_word_sdkconfig_options("custom:ai rui si=艾瑞斯", "esp32c3")
+
     def test_wake_word_disabled_selects_no_model(self):
         model, options, symbols = build._wake_word_sdkconfig_options(
             "disabled",
