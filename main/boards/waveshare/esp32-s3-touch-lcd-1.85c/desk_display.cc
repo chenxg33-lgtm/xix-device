@@ -163,6 +163,9 @@ void DeskDisplay::FeedAudio(bool playback, const int16_t* data, int samples) {
     if (samples <= 0) {
         return;
     }
+    if (!playback) {
+        UsbMic::Feed(data, samples);
+    }
     uint32_t sum = 0;
     int count = 0;
     for (int i = 0; i < samples; i += 4) {
@@ -384,6 +387,7 @@ void DeskDisplay::SetupUI() {
     }
     // HTTP plus JSON parsing needs a real stack; the UI only sees finished results.
     pc_.Start();
+    mic_.Start();
     if (xTaskCreate(FetchTask, "desk_fetch", 6144, this, 2, nullptr) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start the data task");
     }
@@ -462,8 +466,9 @@ void DeskDisplay::Animate() {
     if (resting && fill < 0 && page_ == static_cast<int>(Page::kBoard)) {
         orb_->SetRingShares(data_.waiting, data_.doing, data_.stuck);
     } else if (resting && fill < 0 && On(Page::kMic)) {
-        orb_->SetRingMic(pc_.mic_on());
-        level = pc_.mic_on() ? ReadLevel(false) : 0;
+        const bool on = mic_.state() == UsbMic::State::kOn;
+        orb_->SetRingMic(on);
+        level = on ? ReadLevel(false) : 0;
         orb_->SetLevel(level);
     } else if (resting && fill < 0 && On(Page::kPcStats)) {
         const auto stats = pc_.stats();
@@ -685,8 +690,8 @@ void DeskDisplay::RenderCaption() {
 
 void DeskDisplay::RenderPc() {
     const auto stats = pc_.stats();
-    const bool ready = pc_.mic_ready();
-    const bool mic = ready && pc_.mic_on();
+    const auto state = mic_.state();
+    const bool mic = state == UsbMic::State::kOn;
     char text[48];
     if (stats.fresh) {
         snprintf(text, sizeof(text), "麦克风%s    CPU %d%%", mic ? "开" : "关", stats.cpu);
@@ -694,9 +699,17 @@ void DeskDisplay::RenderPc() {
         snprintf(text, sizeof(text), "%s", mic ? "麦克风开" : "电脑未连上");
     }
     SetText(pc_line_, text);
-    SetTitle(mic_title_, !ready ? "麦克风" : mic ? "麦克风已开" : "麦克风已关");
+    SetTitle(mic_title_, mic ? "麦克风已开" : "麦克风已关");
     SetColor(mic_title_, mic ? kGreen : kText);
-    SetText(mic_line_, !ready ? "还没连上电脑" : mic ? "点一下关" : "点一下打开");
+    const char* line = "点一下打开";
+    if (mic) {
+        line = "点一下关";
+    } else if (state == UsbMic::State::kConnecting) {
+        line = "连接中";
+    } else if (state == UsbMic::State::kNoComputer) {
+        line = "没连上电脑";
+    }
+    SetText(mic_line_, line);
     const int values[3] = {stats.cpu, stats.memory, stats.gpu};
     for (int i = 0; i < 3; ++i) {
         // Negative: this computer cannot report it.
@@ -943,7 +956,7 @@ void DeskDisplay::OnTap() {
             return;
         }
         if (idle && On(Page::kMic)) {
-            pc_.SetMic(pc_.mic_ready() && !pc_.mic_on());
+            mic_.Toggle();
             page_changed_us_ = esp_timer_get_time();
             RenderPc();
             return;
