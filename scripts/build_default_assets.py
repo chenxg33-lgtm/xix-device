@@ -749,6 +749,8 @@ def read_custom_wake_word_from_sdkconfig(sdkconfig_path):
                     except ValueError:
                         print(f"Warning: Invalid threshold value: {value}")
                         config_values['threshold'] = 20  # default (will be converted to 0.2)
+            elif line.startswith('CONFIG_CUSTOM_WAKE_WORD_DURATION_MS='):
+                config_values['duration'] = int(line.split('=', 1)[1])
     
     # Return config only if custom wake word is enabled and required fields are present
     if (config_values.get('use_custom_wake_word', False) and 
@@ -758,7 +760,8 @@ def read_custom_wake_word_from_sdkconfig(sdkconfig_path):
         return {
             'wake_word': config_values['wake_word'],
             'display': config_values['display'],
-            'threshold': config_values['threshold'] / 100.0  # Convert to decimal (20 -> 0.2)
+            'threshold': config_values['threshold'] / 100.0,  # Convert to decimal (20 -> 0.2)
+            'duration': config_values.get('duration', 3000),
         }
     
     return None
@@ -1084,7 +1087,7 @@ def main():
         # Build multinet_model info structure
         multinet_model_info = {
             "language": language,
-            "duration": 3000,  # Default duration in ms
+            "duration": custom_wake_word_config['duration'],
             "threshold": custom_wake_word_config['threshold'],
             "commands": custom_wake_word_commands(
                 custom_wake_word_config['wake_word'], custom_wake_word_config['display']
