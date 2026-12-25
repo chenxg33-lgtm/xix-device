@@ -393,6 +393,9 @@ void DeskDisplay::SetupUI() {
     // HTTP plus JSON parsing needs a real stack; the UI only sees finished results.
     pc_.Start();
     mic_.Start();
+    // Survives a restart, which may happen at night without anyone noticing.
+    quiet_ = Settings("desk", false).GetInt("quiet") != 0;
+    Application::GetInstance().IgnoreWakeWord(quiet_);
     if (xTaskCreate(FetchTask, "desk_fetch", 6144, this, 2, nullptr) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start the data task");
     }
@@ -999,6 +1002,7 @@ void DeskDisplay::SetQuiet(bool on) {
     ESP_LOGI(TAG, "Do not disturb: %s", on ? "on" : "off");
     quiet_ = quiet_starting_ = on;
     Application::GetInstance().IgnoreWakeWord(on);
+    Settings("desk", true).SetInt("quiet", on);
     SetPage(0, -1);
     Refresh();
     // Dark at once when it starts, lit when it ends.
