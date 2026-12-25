@@ -1,6 +1,8 @@
 #include "afe_audio_engine.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 #include <vector>
@@ -442,6 +444,24 @@ void AfeAudioEngine::ProcessingTask() {
         }
 
         EventBits_t bits = xEventGroupGetBits(event_group_);
+        {
+            // Diagnostics: level and voice activity on the AFE output.
+            static int64_t since_us = 0;
+            static int fetches = 0, speech = 0, peak = 0;
+            ++fetches;
+            speech += result->vad_state == VAD_SPEECH;
+            for (size_t i = 0; i < result->data_size / sizeof(int16_t); ++i) {
+                peak = std::max(peak, std::abs(static_cast<int>(result->data[i])));
+            }
+            const int64_t now_us = esp_timer_get_time();
+            if (now_us - since_us >= 5 * 1000 * 1000) {
+                ESP_LOGI(TAG, "diag: fetches=%d in %d ms, bytes=%d, peak=%d, speech=%d, wake=%d voice=%d", fetches,
+                         static_cast<int>((now_us - since_us) / 1000), result->data_size, peak, speech,
+                         (bits & kWakeWordEnabled) != 0, (bits & kVoiceProcessingEnabled) != 0);
+                since_us = now_us;
+                fetches = speech = peak = 0;
+            }
+        }
         if (bits & kWakeWordEnabled) {
             HandleWakeWordResult(result);
         }

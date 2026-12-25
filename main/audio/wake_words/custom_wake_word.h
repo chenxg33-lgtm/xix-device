@@ -70,6 +70,18 @@ private:
     std::mutex wake_word_mutex_;
     std::condition_variable wake_word_cv_;
 
+    // Recent input peak, used to bring quiet speech up to the level MultiNet expects.
+    int input_peak_ = 0;
+    int window_peak_ = 0;
+
+    // Diagnostics, logged every 5 s: is detection running, and does it keep up?
+    int64_t stats_since_us_ = 0;
+    int64_t detect_total_us_ = 0;
+    int64_t detect_max_us_ = 0;
+    int stats_chunks_ = 0;
+    int stats_peak_ = 0;
+
+    void NormalizeLevel(int16_t* data, int samples);
     void FeedSamples(const int16_t* data, size_t samples, bool mono);
     void ParseWakenetModelConfig();
 };
