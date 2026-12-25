@@ -68,6 +68,8 @@ private:
         int stuck = 0;
         int volume = 0;
         int volume_rev = 0;
+        bool quiet = false;
+        int quiet_rev = 0;
         std::string next;
         std::vector<Task> tasks;
         std::vector<Project> projects;
@@ -112,13 +114,14 @@ private:
     void OnTap();
     void OnSwipe(int direction);
     void OnStep(int direction);
-    void OnLongPress();
+    void SetQuiet(bool on);
     void OnVolumeDrag(int volume, bool done);
 
     static void FetchTask(void* arg);
     static void TouchTask(void* arg);
     bool Fetch();
     static bool Parse(const std::string& body, Data& out);
+    static bool IsNewSetting(const char* key, int rev);
     static void ApplyVolume(const Data& data);
 
     lv_obj_t* root_ = nullptr;

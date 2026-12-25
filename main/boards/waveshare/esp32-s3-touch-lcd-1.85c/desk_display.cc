@@ -989,13 +989,16 @@ void DeskDisplay::OnTap() {
     }
 }
 
-void DeskDisplay::OnLongPress() {
-    DisplayLockGuard lock(this);
-    quiet_ = quiet_starting_ = !quiet_;
-    ESP_LOGI(TAG, "Do not disturb: %s", quiet_ ? "on" : "off");
-    Application::GetInstance().IgnoreWakeWord(quiet_);
+// The display lock must be held.
+void DeskDisplay::SetQuiet(bool on) {
+    ESP_LOGI(TAG, "Do not disturb: %s", on ? "on" : "off");
+    quiet_ = quiet_starting_ = on;
+    Application::GetInstance().IgnoreWakeWord(on);
     SetPage(0, -1);
     Refresh();
+    // Dark at once when it starts, lit when it ends.
+    const int64_t now = esp_timer_get_time();
+    active_us_ = on ? now - kQuietLitUs - 1 : now;
 }
 
 void DeskDisplay::OnVolumeDrag(int volume, bool done) {
@@ -1107,7 +1110,8 @@ void DeskDisplay::TouchTask(void* arg) {
         if ((gesture == Gesture::kPending || gesture == Gesture::kLighting) && still &&
             esp_timer_get_time() - start_us >= kLongPressUs) {
             gesture = Gesture::kDone;
-            self->OnLongPress();
+            DisplayLockGuard lock(self);
+            self->SetQuiet(!self->quiet_);
         }
         if (gesture == Gesture::kPending) {
             const bool vertical = std::abs(dy) >= kSwipePixels && std::abs(dy) > std::abs(dx) * 2;
@@ -1143,6 +1147,8 @@ bool DeskDisplay::Parse(const std::string& body, Data& out) {
     out.stuck = JsonInt(root.get(), "stuck");
     out.volume = JsonInt(root.get(), "volume");
     out.volume_rev = JsonInt(root.get(), "volume_rev");
+    out.quiet = cJSON_IsTrue(cJSON_GetObjectItem(root.get(), "quiet"));
+    out.quiet_rev = JsonInt(root.get(), "quiet_rev");
     out.next = JsonString(root.get(), "next");
     const cJSON* item = nullptr;
     cJSON_ArrayForEach (item, cJSON_GetObjectItem(root.get(), "tasks")) {
@@ -1167,17 +1173,22 @@ bool DeskDisplay::Parse(const std::string& body, Data& out) {
     return true;
 }
 
-void DeskDisplay::ApplyVolume(const Data& data) {
-    if (data.volume_rev <= 0 || data.volume < kMinVolume || data.volume > 100) {
-        return;
-    }
-    // Applied once per change on the Iris devices page, so that it never undoes a later drag.
+// Each change on the Iris devices page is applied once, so that it never undoes what is done on
+// the device later.
+bool DeskDisplay::IsNewSetting(const char* key, int rev) {
     Settings settings("desk", true);
-    if (settings.GetInt("volume_rev") == data.volume_rev) {
-        return;
+    if (rev <= 0 || settings.GetInt(key) == rev) {
+        return false;
     }
-    Board::GetInstance().GetAudioCodec()->SetOutputVolume(data.volume);
-    settings.SetInt("volume_rev", data.volume_rev);
+    settings.SetInt(key, rev);
+    return true;
+}
+
+void DeskDisplay::ApplyVolume(const Data& data) {
+    if (data.volume >= kMinVolume && data.volume <= 100 &&
+        IsNewSetting("volume_rev", data.volume_rev)) {
+        Board::GetInstance().GetAudioCodec()->SetOutputVolume(data.volume);
+    }
 }
 
 bool DeskDisplay::Fetch() {
@@ -1212,6 +1223,10 @@ bool DeskDisplay::Fetch() {
     http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
     http->SetHeader("Client-Id", board.GetUuid());
     http->SetHeader("X-Volume", std::to_string(board.GetAudioCodec()->output_volume()));
+    {
+        DisplayLockGuard lock(this);
+        http->SetHeader("X-Quiet", quiet_ ? "1" : "0");
+    }
     if (!http->Open("GET", url)) {
         return false;
     }
@@ -1229,9 +1244,13 @@ bool DeskDisplay::Fetch() {
         return false;
     }
     ApplyVolume(fresh);
+    const bool set_quiet = IsNewSetting("quiet_rev", fresh.quiet_rev);
     DisplayLockGuard lock(this);
     data_ = std::move(fresh);
     last_ok_us_ = esp_timer_get_time();
+    if (set_quiet && data_.quiet != quiet_) {
+        SetQuiet(data_.quiet);
+    }
     RenderData();
     Refresh();
     return true;
