@@ -29,6 +29,7 @@ bool PcLink::Parse(const char* text, Stats& out) {
 
 #ifdef ESP_PLATFORM
 #include <esp_log.h>
+#include <esp_netif.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -61,8 +62,10 @@ void PcLink::Start() {
 
 void PcLink::ReceiveTask(void* arg) {
     while (true) {
-        static_cast<PcLink*>(arg)->Receive();
-        // The network may not be up yet.
+        // Opening a socket before the network stack is initialized aborts.
+        if (esp_netif_get_default_netif() != nullptr) {
+            static_cast<PcLink*>(arg)->Receive();
+        }
         vTaskDelay(pdMS_TO_TICKS(3000));
     }
 }

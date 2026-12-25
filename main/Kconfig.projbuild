@@ -1047,11 +1047,21 @@ config CUSTOM_WAKE_WORD_DISPLAY
 
 config CUSTOM_WAKE_WORD_THRESHOLD
     int "Custom Wake Word Threshold (%)"
+    default 5 if USE_DESK_DISPLAY
     default 20
     range 1 99
     depends on USE_CUSTOM_WAKE_WORD
     help
         Custom Wake Word Threshold, range 1-99, the smaller the more sensitive, default 20
+
+config CUSTOM_WAKE_WORD_DURATION_MS
+    int "Custom Wake Word Window (ms)"
+    default 6000 if USE_DESK_DISPLAY
+    default 3000
+    range 1000 10000
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        How much speech is matched at a time. A longer window cuts fewer wake words in two.
 
 config SEND_WAKE_WORD_DATA
     bool "Send Wake Word Data"
