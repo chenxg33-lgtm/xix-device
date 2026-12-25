@@ -34,6 +34,7 @@ constexpr uint32_t kText = 0xF2F4F7;
 constexpr uint32_t kMuted = 0x8D95A3;
 constexpr uint32_t kAmber = 0xF0B04A;
 constexpr uint32_t kRed = 0xF07B6E;
+constexpr uint32_t kGreen = 0x5AD78C;
 
 constexpr int kPollSeconds = 30;
 constexpr int64_t kStaleUs = 5LL * 60 * 1000 * 1000;
@@ -242,8 +243,8 @@ lv_obj_t* DeskDisplay::MakeBigNumber(lv_obj_t* parent, int y) {
 // Page dots follow the lower rim, item dots the right one.
 void DeskDisplay::MakeDots() {
     auto layer = MakeLayer(root_, false);
-    for (int i = 0; i < kPageCount; ++i) {
-        page_dots_[i] = MakeDot(layer, 6, 90 - (i - (kPageCount - 1) / 2.0f) * 6, 143, width_ / 2);
+    for (auto& dot : page_dots_) {
+        dot = MakeDot(layer, 6, 0, 143, width_ / 2);
     }
     for (int i = 0; i < kMaxItems; ++i) {
         // Positioned by RenderData, which knows how many there are.
@@ -277,6 +278,31 @@ void DeskDisplay::BuildPages() {
     project_stage_ = MakeSmallLabel(page, 84 - kPanelTop, kMuted);
     project_name_ = MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText);
     project_line_ = MakeSmallLabel(page, 250 - kPanelTop, kMuted);
+
+    page = page_fade_[static_cast<int>(Page::kPc)].obj;
+    SetTitle(MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText), "电脑");
+    pc_line_ = MakeSmallLabel(page, 206 - kPanelTop, kMuted);
+
+    page = page_fade_[static_cast<int>(Page::kMic)].obj;
+    mic_title_ = MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText);
+    mic_line_ = MakeSmallLabel(page, 206 - kPanelTop, kMuted);
+
+    page = page_fade_[static_cast<int>(Page::kPcStats)].obj;
+    static const struct {
+        const char* name;
+        uint32_t color;
+    } kRows[3] = {{"CPU", 0x3CE1EB}, {"内存", 0x5C94FF}, {"显卡", 0xB282FF}};
+    for (int i = 0; i < 3; ++i) {
+        const int y = 122 - kPanelTop + i * 58;
+        auto name = MakeLabel(page, 80, 28, 0, kRows[i].color);
+        lv_obj_set_style_text_font(name, &font_desk_ui_20, 0);
+        lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_LEFT, 0);
+        lv_obj_align(name, LV_ALIGN_TOP_LEFT, 58, y - 14);
+        SetText(name, kRows[i].name);
+        pc_values_[i] = MakeLabel(page, 100, 44, 0, kText);
+        lv_obj_set_style_text_align(pc_values_[i], LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_align(pc_values_[i], LV_ALIGN_TOP_RIGHT, -58, y - 21);
+    }
 
     MakeDots();
     caption_ = MakeLabel(root_, 264, LV_SIZE_CONTENT, 0, kText);
@@ -357,6 +383,7 @@ void DeskDisplay::SetupUI() {
             20, this);
     }
     // HTTP plus JSON parsing needs a real stack; the UI only sees finished results.
+    pc_.Start();
     if (xTaskCreate(FetchTask, "desk_fetch", 6144, this, 2, nullptr) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start the data task");
     }
@@ -434,6 +461,14 @@ void DeskDisplay::Animate() {
     orb_->SetRingFill(fill);
     if (resting && fill < 0 && page_ == static_cast<int>(Page::kBoard)) {
         orb_->SetRingShares(data_.waiting, data_.doing, data_.stuck);
+    } else if (resting && fill < 0 && On(Page::kMic)) {
+        orb_->SetRingMic(pc_.mic_on());
+        level = pc_.mic_on() ? ReadLevel(false) : 0;
+        orb_->SetLevel(level);
+    } else if (resting && fill < 0 && On(Page::kPcStats)) {
+        const auto stats = pc_.stats();
+        const float scale = stats.fresh ? 0.01f : 0.0f;
+        orb_->SetRingGauges(stats.cpu * scale, stats.memory * scale, stats.gpu * scale);
     } else {
         orb_->SetRingShares(0, 0, 0);
     }
@@ -485,8 +520,10 @@ void DeskDisplay::UpdateSession(int64_t now) {
 // Turns the backlight off when nothing happens and on again for a touch or a conversation.
 // Returns whether there is anything to draw.
 bool DeskDisplay::UpdateScreenPower(int64_t now) {
-    if (active_us_ == 0 || touch_down_ || !system_text_.empty() || volume_until_us_ != 0 ||
-        Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+    // The load page is meant to be watched, for as long as the computer reports.
+    const bool watching = On(Page::kPcStats) && pc_.stats().fresh;
+    if (active_us_ == 0 || touch_down_ || watching || !system_text_.empty() ||
+        volume_until_us_ != 0 || Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
         active_us_ = now;
     }
     auto backlight = Board::GetInstance().GetBacklight();
@@ -548,6 +585,7 @@ void DeskDisplay::Refresh() {
     volume_fade_.want = volume && !notice;
     if (idle) {
         RenderClock();
+        RenderPc();
     }
 }
 
@@ -657,6 +695,28 @@ void DeskDisplay::RenderCaption() {
     }
 }
 
+void DeskDisplay::RenderPc() {
+    const auto stats = pc_.stats();
+    const bool ready = pc_.mic_ready();
+    const bool mic = ready && pc_.mic_on();
+    char text[48];
+    if (stats.fresh) {
+        snprintf(text, sizeof(text), "麦克风%s    CPU %d%%", mic ? "开" : "关", stats.cpu);
+    } else {
+        snprintf(text, sizeof(text), "%s", mic ? "麦克风开" : "电脑未连上");
+    }
+    SetText(pc_line_, text);
+    SetTitle(mic_title_, !ready ? "麦克风" : mic ? "麦克风已开" : "麦克风已关");
+    SetColor(mic_title_, mic ? kGreen : kText);
+    SetText(mic_line_, !ready ? "还没连上电脑" : mic ? "点一下关" : "点一下打开");
+    const int values[3] = {stats.cpu, stats.memory, stats.gpu};
+    for (int i = 0; i < 3; ++i) {
+        // Negative: this computer cannot report it.
+        snprintf(text, sizeof(text), "%d%%", values[i]);
+        SetText(pc_values_[i], stats.fresh && values[i] >= 0 ? text : "-");
+    }
+}
+
 void DeskDisplay::RenderClock() {
     time_t now = time(nullptr);
     struct tm tm_now;
@@ -686,7 +746,8 @@ void DeskDisplay::RenderClock() {
     SetColor(clock_line_, color);
 
     // Go back to the clock after a while so the desk view is predictable.
-    if (page_ != 0 && now_us - page_changed_us_ > kReturnToClockUs) {
+    const bool watching = On(Page::kPcStats) && pc_.stats().fresh;
+    if (page_ != 0 && !watching && now_us - page_changed_us_ > kReturnToClockUs) {
         SetPage(0, -1);
     }
 }
@@ -700,7 +761,7 @@ int DeskDisplay::ItemCount() const {
 
 bool DeskDisplay::StepsItems() const {
     return Application::GetInstance().GetDeviceState() == kDeviceStateIdle &&
-           system_text_.empty() && ItemCount() > 0;
+           system_text_.empty() && (ItemCount() > 0 || page_ >= kMainPages);
 }
 
 void DeskDisplay::SetPage(int page, int direction) {
@@ -757,7 +818,15 @@ void DeskDisplay::RenderData() {
         }
     }
 
+    const bool inside = page_ >= kMainPages;
+    const int first = inside ? kMainPages : 0;
+    const int shown = inside ? kPageCount - kMainPages : kMainPages;
     for (int i = 0; i < kPageCount; ++i) {
+        const int place = i - first;
+        SetHidden(page_dots_[i], place < 0 || place >= shown);
+        const float angle = (90 - (place - (shown - 1) / 2.0f) * 6) * 3.14159265f / 180;
+        lv_obj_set_pos(page_dots_[i], width_ / 2 + std::lround(std::cos(angle) * 143) - 3,
+                       height_ / 2 + std::lround(std::sin(angle) * 143) - 3);
         lv_obj_set_style_bg_opa(page_dots_[i], i == page_ ? 230 : 70, 0);
     }
     const int dots = count > 1 ? std::min(count, kMaxItems) : 0;
@@ -844,12 +913,21 @@ void DeskDisplay::OnSwipe(int direction) {
     if (root_ == nullptr || Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
         return;
     }
-    SetPage((page_ + direction + kPageCount) % kPageCount, direction);
+    // Left and right stay inside the computer pages once they are open.
+    const int first = page_ >= kMainPages ? kMainPages : 0;
+    const int count = page_ >= kMainPages ? kPageCount - kMainPages : kMainPages;
+    SetPage(first + (page_ - first + direction + count) % count, direction);
 }
 
 // Up or down on the to-do and project pages: the next or previous item, sliding vertically.
 void DeskDisplay::OnStep(int direction) {
     DisplayLockGuard lock(this);
+    if (page_ >= kMainPages) {
+        if (direction < 0) {
+            SetPage(static_cast<int>(Page::kPc), -1);
+        }
+        return;
+    }
     const int count = ItemCount();
     if (count == 0) {
         return;
@@ -870,7 +948,19 @@ void DeskDisplay::OnTap() {
     std::string question;
     {
         DisplayLockGuard lock(this);
-        if (StepsItems()) {
+        const bool idle =
+            Application::GetInstance().GetDeviceState() == kDeviceStateIdle && system_text_.empty();
+        if (idle && On(Page::kPc)) {
+            SetPage(static_cast<int>(Page::kMic), 1);
+            return;
+        }
+        if (idle && On(Page::kMic)) {
+            pc_.SetMic(pc_.mic_ready() && !pc_.mic_on());
+            page_changed_us_ = esp_timer_get_time();
+            RenderPc();
+            return;
+        }
+        if (StepsItems() && ItemCount() > 0) {
             question = page_ == static_cast<int>(Page::kTasks)
                            ? "说说这件事：" + data_.tasks[item_index_].title
                            : "说说这个项目的进展：" + data_.projects[item_index_].name;
