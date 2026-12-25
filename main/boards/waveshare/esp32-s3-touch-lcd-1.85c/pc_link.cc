@@ -41,9 +41,24 @@ bool PcLink::ParseName(const char* text, bool& cable, std::string& name) {
     return true;
 }
 
+bool PcLink::ParseOffer(const char* text, uint32_t& size, uint32_t& crc) {
+    unsigned long bytes = 0, check = 0;
+    char extra;
+    if (sscanf(text, "xixmdl1 offer %lu %lx %c", &bytes, &check, &extra) != 2 || bytes == 0 ||
+        bytes > 0xFFFF) {
+        return false;
+    }
+    size = bytes;
+    crc = check;
+    return true;
+}
+
 #ifdef ESP_PLATFORM
+#include "audio/wake_words/wake_model_store.h"
+
 #include <esp_log.h>
 #include <esp_netif.h>
+#include <esp_rom_crc.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -55,6 +70,11 @@ namespace {
 constexpr uint16_t kPort = 18600;
 constexpr uint32_t kFreshMs = 8000;
 constexpr uint32_t kReplyMs = 5000;
+// "xixmdl2\0", where in the model it belongs, and the bytes.
+constexpr char kModelMagic[8] = {'x', 'i', 'x', 'm', 'd', 'l', '2', 0};
+constexpr int kModelHead = sizeof(kModelMagic) + sizeof(uint32_t);
+constexpr uint32_t kModelRetryMs = 400;
+constexpr int kModelTries = 15;
 
 uint32_t NowMs() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 }  // namespace
@@ -70,6 +90,87 @@ PcLink::Stats PcLink::stats() const {
 
 PcLink* PcLink::instance_ = nullptr;
 
+bool PcLink::recording_names() const {
+    const uint32_t seen = names_ms_;
+    return seen != 0 && NowMs() - seen < kFreshMs && stats().fresh;
+}
+
+void PcLink::AcceptModel() {
+    Model offered = Model::kOffered;
+    if (model_.compare_exchange_strong(offered, Model::kReceiving)) {
+        model_percent_ = 0;
+    }
+}
+
+void PcLink::SendText(const char* text) {
+    sockaddr_in to = {};
+    to.sin_family = AF_INET;
+    to.sin_port = port_;
+    to.sin_addr.s_addr = address_;
+    sendto(socket_, text, strlen(text), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+}
+
+void PcLink::HandleOffer(uint32_t size, uint32_t crc) {
+    // The computer keeps repeating an offer until it is answered. One that comes back after a
+    // pause was started again by hand.
+    const bool again = NowMs() - offer_ms_ > 3 * 1000;
+    const bool same = size == offer_size_ && crc == offer_crc_;
+    offer_ms_ = NowMs();
+    if (model_ == Model::kReceiving || (same && !again && model_ != Model::kNone)) {
+        return;
+    }
+    offer_size_ = size;
+    offer_crc_ = crc;
+    model_data_.clear();
+    asked_ = 0;
+    model_ = Model::kOffered;
+}
+
+void PcLink::HandleModelData(const uint8_t* data, int size) {
+    uint32_t at;
+    memcpy(&at, data + sizeof(kModelMagic), sizeof(at));
+    data += kModelHead;
+    size -= kModelHead;
+    if (model_ != Model::kReceiving || size <= 0 || at != model_data_.size() ||
+        at + size > offer_size_) {
+        return;
+    }
+    model_data_.insert(model_data_.end(), data, data + size);
+    model_percent_ = model_data_.size() * 100 / offer_size_;
+    asked_ms_ = 0;
+    asked_ = 0;
+    if (model_data_.size() < offer_size_) {
+        return;
+    }
+    const bool saved = esp_rom_crc32_le(0, model_data_.data(), model_data_.size()) == offer_crc_ &&
+                       WakeModelStore::GetInstance().Save(model_data_);
+    model_data_ = {};
+    model_ = saved ? Model::kInstalled : Model::kFailed;
+    SendText(saved ? "xixmdl1 done" : "xixmdl1 failed");
+}
+
+// Called at least twice a second.
+void PcLink::AskForModel() {
+    const uint32_t now = NowMs();
+    if (model_ == Model::kOffered && now - offer_ms_ > kFreshMs) {
+        model_ = Model::kNone;
+    }
+    if (model_ != Model::kReceiving || (asked_ms_ != 0 && now - asked_ms_ < kModelRetryMs)) {
+        return;
+    }
+    if (++asked_ > kModelTries) {
+        ESP_LOGW(TAG, "The computer stopped sending the wake word");
+        model_data_ = {};
+        model_ = Model::kFailed;
+        SendText("xixmdl1 failed");
+        return;
+    }
+    char text[32];
+    snprintf(text, sizeof(text), "xixmdl1 get %u", static_cast<unsigned>(model_data_.size()));
+    SendText(text);
+    asked_ms_ = now == 0 ? 1 : now;
+}
+
 std::string PcLink::name() const {
     std::lock_guard<std::mutex> lock(name_mutex_);
     return name_;
@@ -79,7 +180,9 @@ void PcLink::ToggleMic() {
     if (mic_ == Mic::kOn) {
         mic_ = Mic::kOff;
     } else {
-        mic_ = !stats().fresh ? Mic::kNoComputer : !cable_ ? Mic::kNoCable : Mic::kOn;
+        mic_ = !stats().fresh                  ? Mic::kNoComputer
+               : !cable_ && !recording_names() ? Mic::kNoCable
+                                               : Mic::kOn;
     }
     ESP_LOGI(TAG, "Microphone over Wi-Fi: %s", mic_ == Mic::kOn ? "on" : "off");
 }
@@ -120,7 +223,7 @@ void PcLink::Send(const int16_t* data, int samples) {
 
 void PcLink::Start() {
     instance_ = this;
-    if (xTaskCreate(ReceiveTask, "pc_link", 3072, this, 2, nullptr) != pdPASS) {
+    if (xTaskCreate(ReceiveTask, "pc_link", 5120, this, 2, nullptr) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start the receiver");
     }
 }
@@ -151,19 +254,41 @@ void PcLink::Receive() {
         return;
     }
     socket_ = sock;
+    const timeval timeout = {.tv_sec = 0, .tv_usec = 300 * 1000};
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     uint32_t replied_ms = 0;
+    std::vector<char> packet(kModelHead + 1024 + 1);
+    char* const text = packet.data();
     while (true) {
-        char text[64];
+        AskForModel();
         sockaddr_in from = {};
         socklen_t from_size = sizeof(from);
-        const int size = recvfrom(sock, text, sizeof(text) - 1, 0,
+        const int size = recvfrom(sock, text, packet.size() - 1, 0,
                                   reinterpret_cast<sockaddr*>(&from), &from_size);
         if (size < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;
+            }
             break;
         }
         text[size] = '\0';
         const uint32_t address = from.sin_addr.s_addr;
         if (address_ != 0 && address != address_ && this->stats().fresh) {
+            continue;
+        }
+        if (address == address_ && size > kModelHead &&
+            memcmp(text, kModelMagic, sizeof(kModelMagic)) == 0) {
+            HandleModelData(reinterpret_cast<const uint8_t*>(text), size);
+            continue;
+        }
+        uint32_t model_size, model_crc;
+        if (address == address_ && ParseOffer(text, model_size, model_crc)) {
+            HandleOffer(model_size, model_crc);
+            continue;
+        }
+        if (address == address_ && strcmp(text, "xixrec1") == 0) {
+            const uint32_t seen = NowMs();
+            names_ms_ = seen == 0 ? 1 : seen;
             continue;
         }
         bool cable = false;

@@ -1064,6 +1064,16 @@ config CUSTOM_WAKE_WORD_DURATION_MS
     help
         How much speech is matched at a time. A longer window cuts fewer wake words in two.
 
+config BUILTIN_WAKE_NET
+    bool "Wake Word Network of the Board"
+    default y if USE_DESK_DISPLAY
+    default n
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        Recognize one name with the small network in wake_word.xwn in the board's folder, trained
+        by scripts/wake_word, instead of MultiNet. The name on the screen is the last entry of
+        Custom Wake Word Display.
+
 config SEND_WAKE_WORD_DATA
     bool "Send Wake Word Data"
     default y

@@ -18,6 +18,7 @@
 
 #include "audio_codec.h"
 #include "wake_word.h"
+#include "wake_net.h"
 #include "wake_word_audio_cache.h"
 
 class CustomWakeWord : public WakeWord {
@@ -90,6 +91,15 @@ private:
     static constexpr int kNameChunks = 63;        // about 2 s
     int window_chunks_ = 0;       // since matching last started afresh
     int chunks_since_start_ = 0;  // since speech last started
+
+    // The network trained for one name. When there is one, MultiNet is not loaded at all.
+    WakeNet net_;
+    std::vector<uint8_t> net_model_;
+    uint32_t net_revision_ = 0;
+    float net_best_ = 0;  // highest score since the last report
+    int net_steps_ = 0;
+    bool LoadNet();
+    void FeedNet();
 
     bool SpeechStarts(const int16_t* data, int samples);
     void NormalizeLevel(int16_t* data, int samples);

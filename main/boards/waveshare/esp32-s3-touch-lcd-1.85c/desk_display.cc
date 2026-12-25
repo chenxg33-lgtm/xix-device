@@ -1,6 +1,7 @@
 #include "desk_display.h"
 
 #include "application.h"
+#include "audio/wake_words/wake_model_store.h"
 #include "audio_codec.h"
 #include "backlight.h"
 #include "board.h"
@@ -361,6 +362,10 @@ void DeskDisplay::BuildPages() {
     quiet_title_ = MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText);
     quiet_line_ = MakeSmallLabel(page, 206 - kPanelTop, kMuted);
 
+    page = page_fade_[static_cast<int>(Page::kWakeWord)].obj;
+    wake_title_ = MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText);
+    wake_line_ = MakeSmallLabel(page, 206 - kPanelTop, kMuted);
+
     page = page_fade_[static_cast<int>(Page::kWifi)].obj;
     wifi_title_ = MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText);
     wifi_line_ = MakeSmallLabel(page, 206 - kPanelTop, kMuted);
@@ -698,6 +703,9 @@ bool DeskDisplay::UpdateScreenPower(int64_t now) {
     }
     const bool busy =
         watching || !system_text_.empty() || volume_until_us_ != 0 || state != kDeviceStateIdle;
+    // Saying the name for a recording is not a call.
+    Application::GetInstance().IgnoreWakeWord(
+        quiet_ || (pc_.recording_names() && pc_.mic() == PcLink::Mic::kOn));
     if (active_us_ == 0 || touch_down_ || (busy && !quiet_) || setup) {
         active_us_ = now;
     }
@@ -951,6 +959,46 @@ void DeskDisplay::RenderSettings() {
     } else if (On(Page::kQuiet)) {
         SetTitle(quiet_title_, quiet_ ? "勿扰已开" : "勿扰已关");
         SetText(quiet_line_, quiet_ ? "点一下关" : "点一下打开");
+    } else if (On(Page::kWakeWord)) {
+        RenderWakeWord();
+    }
+}
+
+void DeskDisplay::RenderWakeWord() {
+    const int own = WakeModelStore::GetInstance().count();
+    const bool confirm = esp_timer_get_time() < wake_confirm_until_us_;
+    const auto model = pc_.model();
+    uint32_t color = kMuted;
+    std::string line = own > 0 ? "点一下退回上一个" : "用电脑上的程序训练";
+    if (model == PcLink::Model::kReceiving) {
+        line = "正在装 " + std::to_string(pc_.model_percent()) + "%";
+    } else if (model == PcLink::Model::kOffered) {
+        line = "有新的 点一下装上";
+        color = kGreen;
+    } else if (confirm) {
+        line = "再点一下确认";
+    } else if (model == PcLink::Model::kFailed) {
+        line = "没装上 在电脑上重试";
+        color = kRed;
+    }
+    SetTitle(wake_title_, own > 0 ? "自己训练的唤醒词" : "自带的唤醒词");
+    SetText(wake_line_, line);
+    SetColor(wake_line_, color);
+}
+
+// Only a tap here installs what the computer offers.
+void DeskDisplay::TapWakeWord() {
+    const int64_t now = esp_timer_get_time();
+    const auto model = pc_.model();
+    if (model == PcLink::Model::kOffered) {
+        pc_.AcceptModel();
+    } else if (model != PcLink::Model::kReceiving && WakeModelStore::GetInstance().count() > 0) {
+        if (now < wake_confirm_until_us_) {
+            wake_confirm_until_us_ = 0;
+            WakeModelStore::GetInstance().Revert();
+        } else {
+            wake_confirm_until_us_ = now + kWifiConfirmUs;
+        }
     }
 }
 
@@ -1003,6 +1051,8 @@ bool DeskDisplay::TapSetting(int x) {
     } else if (On(Page::kQuiet)) {
         SetQuiet(!quiet_);
         return true;
+    } else if (On(Page::kWakeWord)) {
+        TapWakeWord();
     } else {
         return false;
     }
@@ -1022,7 +1072,9 @@ void DeskDisplay::Sleep() {
 void DeskDisplay::ToggleMic() {
     const auto state = mic_.state();
     const bool wired = state == UsbMic::State::kOn || state == UsbMic::State::kConnecting;
-    if (wired || (pc_.mic() != PcLink::Mic::kOn && usb_serial_jtag_is_connected())) {
+    // Names are recorded over Wi-Fi: Windows changes the sound of a USB microphone.
+    if (wired || (pc_.mic() != PcLink::Mic::kOn && !pc_.recording_names() &&
+                  usb_serial_jtag_is_connected())) {
         pc_.StopMic();
         mic_.Toggle();
     } else {
@@ -1145,7 +1197,7 @@ void DeskDisplay::SetPage(int page, int direction) {
     page_fade_[page_].from_x = direction * 28;
     page_fade_[page_].from_y = 0;
     page_ = page;
-    wifi_confirm_until_us_ = 0;
+    wifi_confirm_until_us_ = wake_confirm_until_us_ = 0;
     item_index_ = 0;
     page_fade_[page_].from_x = direction * 28;
     page_fade_[page_].from_y = 0;
