@@ -946,6 +946,15 @@ choice DISPLAY_ESP32S3_TOUCH_LCD_1_85C
         bool "version 2.0"
 endchoice
 
+config USE_DESK_DISPLAY
+    bool "Desk companion screens (clock, to-dos, project progress)"
+    depends on BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_1_85C
+    default n
+    help
+        Show a clock, to-dos and project progress while idle, and a large
+        conversation view while talking. Data comes from the "desk" endpoint
+        next to the configured OTA address.
+
 
 choice DISPLAY_STYLE
     prompt "Select display style"

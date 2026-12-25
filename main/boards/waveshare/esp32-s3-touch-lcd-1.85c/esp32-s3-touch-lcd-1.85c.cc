@@ -2,6 +2,9 @@
 #include "codecs/no_audio_codec.h"
 #include "codecs/box_audio_codec.h"
 #include "display/lcd_display.h"
+#if CONFIG_USE_DESK_DISPLAY
+#include "desk_display.h"
+#endif
 #include "system_reset.h"
 #include "application.h"
 #include "button.h"
@@ -350,8 +353,16 @@ private:
         esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
 
+#if CONFIG_USE_DESK_DISPLAY
+        auto desk = new DeskDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X,
+                                    DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y,
+                                    DISPLAY_SWAP_XY);
+        desk->StartTouch(i2c_bus_);
+        display_ = desk;
+#else
         display_ = new SpiLcdDisplay(panel_io, panel,
                                     DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+#endif
     }
 
     void InitializeButtons() {
