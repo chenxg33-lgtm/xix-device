@@ -4,6 +4,7 @@
 #include "display/lcd_display.h"
 #include "particle_orb.h"
 #include "pc_link.h"
+#include "usb_mic.h"
 
 #include <driver/i2c_master.h>
 #include <atomic>
@@ -146,6 +147,7 @@ private:
     std::unique_ptr<ParticleOrb> orb_;
     Data data_;
     PcLink pc_;
+    UsbMic mic_;
     int page_ = 0;
     int item_index_ = 0;  // on the to-do and project pages
     int64_t page_changed_us_ = 0;

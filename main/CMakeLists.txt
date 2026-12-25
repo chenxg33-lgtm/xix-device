@@ -1021,6 +1021,10 @@ if(CONFIG_USE_DESK_DISPLAY)
     if(NOT CMAKE_BUILD_EARLY_EXPANSION)
         idf_component_get_property(lvgl_lib lvgl__lvgl COMPONENT_LIB)
         target_compile_options(${lvgl_lib} PRIVATE -O2)
+        # TinyUSB is configured by the application.
+        idf_component_get_property(tusb_lib espressif__tinyusb COMPONENT_LIB)
+        target_include_directories(${tusb_lib} PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/tinyusb_config")
     endif()
 endif()
 
@@ -1189,6 +1193,9 @@ if(CONFIG_IDF_TARGET_ESP32S3)
 endif()
 
 set(MAIN_PRIV_REQUIRES_EXTRA "")
+if(CONFIG_USE_DESK_DISPLAY)
+    list(APPEND MAIN_PRIV_REQUIRES_EXTRA espressif__tinyusb)
+endif()
 if(CONFIG_XIAOZHI_NETWORK_ETHERNET AND CONFIG_XIAOZHI_ETH_PHY_IP101)
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA espressif__ip101)
 endif()
