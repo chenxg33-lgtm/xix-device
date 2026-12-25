@@ -2,6 +2,7 @@
 #define PARTICLE_ORB_H
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 // Software particle renderer for a square RGB565 buffer. Has no ESP-IDF or LVGL dependency, so
@@ -28,8 +29,11 @@ public:
     // Particles make way for the finger.
     void SetTouch(bool down, int x, int y);
 
-    // Advances the animation by dt seconds and redraws the whole buffer.
+    // Advances the animation by dt seconds and redraws what changed.
     void Step(float dt);
+    // Reports the rectangles (inclusive) that the last Step touched. At rest that is only the
+    // rim, which is far cheaper to send to the panel than the whole buffer.
+    void ForEachDirty(const std::function<void(int x1, int y1, int x2, int y2)>& report) const;
 
 private:
     static constexpr int kCount = 560;
@@ -47,7 +51,18 @@ private:
 
     float Sin(float a) const;
     static Color Mix(const Color& a, const Color& b, float t);
-    void DrawGlow(float cx, float cy, float radius, const Color& color, float strength);
+    struct Glow {
+        int x, y, radius, radius2, scale, r, g, b;
+    };
+    struct Box {
+        int x1, y1, x2, y2;
+        bool empty() const { return x1 > x2 || y1 > y2; }
+        void Add(int left, int top, int right, int bottom);
+    };
+    Glow MakeGlow(float cx, float cy, float radius, const Color& color, float strength) const;
+    void DrawGlows(const Glow* glows, int count);
+    int RimInset(int y) const;
+    void Clear();
     void DrawParticle(float x, float y, int radius, const Color& color, float strength);
 
     uint16_t* pixels_;
@@ -56,6 +71,12 @@ private:
     std::vector<uint8_t> kernels_[kMaxRadius + 1];
     uint8_t glow_[256];
     float sine_[1024];
+
+    // Drawn by the last frame, and by the one before it, which has to be erased.
+    Box drawn_ = {0, 0, -1, -1};
+    Box dirty_ = {0, 0, -1, -1};
+    bool rim_only_ = false;
+    bool was_rim_only_ = false;
 
     Mode mode_ = Mode::kRing;
     float time_ = 0;

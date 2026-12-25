@@ -48,7 +48,7 @@ void Backlight::SetBrightness(uint8_t brightness, bool permanent) {
         brightness = 100;
     }
 
-    if (brightness_ == brightness) {
+    if (brightness_ == brightness && target_brightness_ == brightness) {
         return;
     }
 

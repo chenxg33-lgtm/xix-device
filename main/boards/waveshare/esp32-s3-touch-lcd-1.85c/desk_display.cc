@@ -2,6 +2,7 @@
 
 #include "application.h"
 #include "audio_codec.h"
+#include "backlight.h"
 #include "board.h"
 #include "cjson_utils.h"
 #include "lvgl_theme.h"
@@ -37,6 +38,11 @@ constexpr uint32_t kRed = 0xF07B6E;
 constexpr int kPollSeconds = 30;
 constexpr int64_t kStaleUs = 5LL * 60 * 1000 * 1000;
 constexpr int64_t kReturnToClockUs = 60LL * 1000 * 1000;
+// A conversation closes by itself after this much silence, and the panel goes dark later.
+constexpr int64_t kSilenceUs = 10LL * 1000 * 1000;
+constexpr int64_t kAnswerTimeoutUs = 30LL * 1000 * 1000;
+constexpr int64_t kMaxListenUs = 60LL * 1000 * 1000;
+constexpr int64_t kScreenOffUs = 30LL * 1000 * 1000;
 constexpr size_t kMaxBody = 8 * 1024;
 
 constexpr uint8_t kTouchAddress = 0x15;  // CST816
@@ -48,9 +54,12 @@ constexpr int64_t kLongPressUs = 700 * 1000;
 constexpr int kPixelsPerVolumeStep = 3;
 constexpr int kMinVolume = 10;
 
+// Text of a page lies between this distance from the top and from the bottom.
+constexpr int kPanelTop = 74;
+
 // Seconds for text to appear and to leave.
-constexpr float kFadeIn = 0.32f;
-constexpr float kFadeOut = 0.2f;
+constexpr float kFadeIn = 0.24f;
+constexpr float kFadeOut = 0.12f;
 
 // The sphere needs a smooth rate; the resting ring moves slowly enough for a lower one, which
 // leaves the CPU to the wake word engine.
@@ -192,6 +201,14 @@ lv_obj_t* DeskDisplay::MakeLayer(lv_obj_t* parent, bool opaque) {
     return layer;
 }
 
+// Holds the text of a page. Fading redraws the whole object, so it is no larger than needed.
+lv_obj_t* DeskDisplay::MakePanel(lv_obj_t* parent) {
+    auto panel = MakeLayer(parent, false);
+    lv_obj_set_size(panel, 270, height_ - 2 * kPanelTop);
+    lv_obj_set_pos(panel, (width_ - 270) / 2, kPanelTop);
+    return panel;
+}
+
 lv_obj_t* DeskDisplay::MakeLabel(lv_obj_t* parent, int width, int height, int y, uint32_t color) {
     auto label = lv_label_create(parent);
     lv_label_set_text(label, "");
@@ -236,37 +253,37 @@ void DeskDisplay::MakeDots() {
 
 void DeskDisplay::BuildPages() {
     for (auto& fade : page_fade_) {
-        fade.obj = MakeLayer(root_, false);
+        fade.obj = MakePanel(root_);
         fade.from_y = 0;
     }
 
     auto page = page_fade_[static_cast<int>(Page::kClock)].obj;
-    clock_ = MakeBigNumber(page, 118);
+    clock_ = MakeBigNumber(page, 118 - kPanelTop);
     lv_label_set_text(clock_, "--:--");
-    clock_line_ = MakeSmallLabel(page, 224, kMuted);
+    clock_line_ = MakeSmallLabel(page, 224 - kPanelTop, kMuted);
 
     page = page_fade_[static_cast<int>(Page::kBoard)].obj;
-    board_count_ = MakeBigNumber(page, 110);
-    board_label_ = MakeSmallLabel(page, 204, kAmber);
-    board_line_ = MakeSmallLabel(page, 248, kMuted);
+    board_count_ = MakeBigNumber(page, 110 - kPanelTop);
+    board_label_ = MakeSmallLabel(page, 204 - kPanelTop, kAmber);
+    board_line_ = MakeSmallLabel(page, 248 - kPanelTop, kMuted);
 
     page = page_fade_[static_cast<int>(Page::kTasks)].obj;
-    task_state_ = MakeSmallLabel(page, 84, kAmber);
+    task_state_ = MakeSmallLabel(page, 84 - kPanelTop, kAmber);
     task_title_ = MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText);
 
     page = page_fade_[static_cast<int>(Page::kProject)].obj;
-    project_stage_ = MakeSmallLabel(page, 84, kMuted);
+    project_stage_ = MakeSmallLabel(page, 84 - kPanelTop, kMuted);
     project_name_ = MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText);
-    project_line_ = MakeSmallLabel(page, 250, kMuted);
+    project_line_ = MakeSmallLabel(page, 250 - kPanelTop, kMuted);
 
     MakeDots();
     caption_ = MakeLabel(root_, 264, LV_SIZE_CONTENT, 0, kText);
     caption_fade_.obj = caption_;
     notice_ = MakeLabel(root_, 264, 220, 74, kText);
     notice_fade_.obj = notice_;
-    auto layer = MakeLayer(root_, false);
-    volume_ = MakeBigNumber(layer, 118);
-    SetText(MakeSmallLabel(layer, 224, kMuted), "音量");
+    auto layer = MakePanel(root_);
+    volume_ = MakeBigNumber(layer, 118 - kPanelTop);
+    SetText(MakeSmallLabel(layer, 224 - kPanelTop, kMuted), "音量");
     volume_fade_.obj = layer;
     volume_fade_.from_y = 0;
 
@@ -346,6 +363,10 @@ void DeskDisplay::SetupUI() {
 // Runs in the LVGL task, which already holds the display lock.
 void DeskDisplay::Animate() {
     const int64_t now = esp_timer_get_time();
+    UpdateSession(now);
+    if (!UpdateScreenPower(now)) {
+        return;
+    }
     const auto state = Application::GetInstance().GetDeviceState();
     const bool resting = state == kDeviceStateIdle || !system_text_.empty();
     bool fading = caption_fade_.moving() || notice_fade_.moving() || volume_fade_.moving() ||
@@ -361,20 +382,22 @@ void DeskDisplay::Animate() {
     const float dt = last_frame_us_ == 0 ? 0.04f : (now - last_frame_us_) / 1e6f;
     last_frame_us_ = now;
     RenderCaption();
+    // The cap only guards against a stall: a slow frame must not stretch the transition.
+    const float fade_dt = std::min(dt, 0.12f);
     // A page waits for the one before it, and for the conversation, to clear the panel.
     bool leaving = !caption_fade_.want && caption_fade_.shown > 0;
     for (auto& fade : page_fade_) {
         if (!fade.want) {
-            fade.Step(std::min(dt, 0.05f));
+            fade.Step(fade_dt);
             leaving |= fade.shown > 0;
         }
     }
     for (auto fade : {&caption_fade_, &notice_fade_, &volume_fade_, &dots_fade_}) {
-        fade->Step(std::min(dt, 0.05f));
+        fade->Step(fade_dt);
     }
     for (auto& fade : page_fade_) {
         if (fade.want && !leaving) {
-            fade.Step(std::min(dt, 0.05f));
+            fade.Step(fade_dt);
         }
     }
     if (volume_until_us_ != 0 && now >= volume_until_us_) {
@@ -412,8 +435,68 @@ void DeskDisplay::Animate() {
         orb_->SetRingShares(0, 0, 0);
     }
     orb_->SetVeil(caption_fade_.want && !resting ? caption_half_height_ : 0);
+    orb_->SetTouch(touch_down_, touch_x_, touch_y_);
     orb_->Step(dt);
-    lv_obj_invalidate(canvas_);
+    orb_->ForEachDirty([this](int x1, int y1, int x2, int y2) {
+        const lv_area_t area = {x1, y1, x2, y2};
+        lv_obj_invalidate_area(canvas_, &area);
+    });
+}
+
+// Ends the conversation once nobody speaks any more.
+void DeskDisplay::UpdateSession(int64_t now) {
+    auto& app = Application::GetInstance();
+    const bool listening = app.GetDeviceState() == kDeviceStateListening;
+    if (listening && !was_listening_) {
+        listen_since_us_ = heard_us_ = now;
+    }
+    was_listening_ = listening;
+    if (!listening) {
+        return;
+    }
+    if (app.IsVoiceDetected()) {
+        heard_us_ = now;
+    }
+    if (now - heard_us_ > (thinking_ ? kAnswerTimeoutUs : kSilenceUs) ||
+        now - listen_since_us_ > kMaxListenUs) {
+        ESP_LOGI(TAG, "Nobody is speaking, ending the conversation");
+        // The state changes later in the main task; do not toggle again before that.
+        listen_since_us_ = heard_us_ = now;
+        app.ToggleChatState();
+    }
+}
+
+// Turns the backlight off when nothing happens and on again for a touch or a conversation.
+// Returns whether there is anything to draw.
+bool DeskDisplay::UpdateScreenPower(int64_t now) {
+    if (active_us_ == 0 || touch_down_ || !system_text_.empty() || volume_until_us_ != 0 ||
+        Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+        active_us_ = now;
+    }
+    auto backlight = Board::GetInstance().GetBacklight();
+    if (backlight == nullptr) {
+        return true;
+    }
+    const bool dark = now - active_us_ > kScreenOffUs;
+    if (dark && !dark_) {
+        dark_ = true;
+        if (backlight->brightness() > 0) {
+            lit_brightness_ = backlight->brightness();
+        }
+        backlight->SetBrightness(0);
+    } else if (!dark && dark_) {
+        dark_ = false;
+        last_frame_us_ = 0;
+        backlight->SetBrightness(lit_brightness_);
+    }
+    if (dark_ && backlight->brightness() == 0) {
+        // Wakes up on the clock. Not drawing also leaves the CPU to the wake word engine.
+        if (page_ != 0) {
+            SetPage(0, -1);
+        }
+        return false;
+    }
+    return true;
 }
 
 // Must be called with the display lock held.
@@ -692,6 +775,7 @@ void DeskDisplay::SetChatMessage(const char* role, const char* content) {
         // Between the end of the question and the first spoken word.
         thinking_ = from_user && !text.empty();
         system_text_.clear();
+        listen_since_us_ = heard_us_ = esp_timer_get_time();
         SetCaption(text, from_user);
     }
     Refresh();
@@ -883,23 +967,24 @@ void DeskDisplay::TouchTask(void* arg) {
                 }
             }
             gesture = Gesture::kNone;
-            DisplayLockGuard lock(self);
-            if (self->orb_ != nullptr) {
-                self->orb_->SetTouch(false, 0, 0);
-            }
+            self->touch_down_ = false;
             continue;
         }
 
         misses = 0;
         x = ((raw[1] & 0x0F) << 8) | raw[2];
         y = ((raw[3] & 0x0F) << 8) | raw[4];
+        self->touch_x_ = x;
+        self->touch_y_ = y;
         if (gesture == Gesture::kNone) {
-            gesture = Gesture::kPending;
+            // The touch that lights a dark panel does nothing else.
+            gesture = self->dark_ ? Gesture::kDone : Gesture::kPending;
             start_x = x;
             start_y = y;
             start_us = esp_timer_get_time();
             start_volume = Board::GetInstance().GetAudioCodec()->output_volume();
         }
+        self->touch_down_ = true;
         const int dx = x - start_x, dy = y - start_y;
         if (gesture == Gesture::kPending) {
             const bool vertical = std::abs(dy) >= kSwipePixels && std::abs(dy) > std::abs(dx) * 2;
@@ -925,10 +1010,6 @@ void DeskDisplay::TouchTask(void* arg) {
             volume =
                 std::clamp(start_volume + (start_y - y) / kPixelsPerVolumeStep, kMinVolume, 100);
             self->OnVolumeDrag(volume, false);
-        }
-        DisplayLockGuard lock(self);
-        if (self->orb_ != nullptr) {
-            self->orb_->SetTouch(true, x, y);
         }
     }
 }

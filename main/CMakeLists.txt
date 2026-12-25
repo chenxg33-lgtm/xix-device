@@ -1012,6 +1012,13 @@ file(GLOB BOARD_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/*.c
 )
 list(APPEND SOURCES ${BOARD_SOURCES})
+if(CONFIG_USE_DESK_DISPLAY)
+    # Drawn in software for every frame; the rest of the firmware stays optimized for size.
+    set_source_files_properties(
+        "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/particle_orb.cc"
+        PROPERTIES COMPILE_OPTIONS "-O2"
+    )
+endif()
 
 # Select one audio engine for each chip family
 if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4 OR CONFIG_IDF_TARGET_ESP32S31)
