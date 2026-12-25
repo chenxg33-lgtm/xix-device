@@ -183,7 +183,7 @@ void McpServer::AddCommonTools() {
     if (backlight) {
 #ifdef CONFIG_USE_DESK_DISPLAY
         // The desk display turns itself off; a dim panel only looks broken.
-        constexpr int kMinBrightness = 30;
+        constexpr int kMinBrightness = 10;
 #else
         constexpr int kMinBrightness = 0;
 #endif

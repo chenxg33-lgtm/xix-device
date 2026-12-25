@@ -6,6 +6,7 @@
 #include "board.h"
 #include "cjson_utils.h"
 #include "lvgl_theme.h"
+#include "mcp_server.h"
 #include "ota.h"
 #include "settings.h"
 #include "system_info.h"
@@ -51,7 +52,12 @@ constexpr int64_t kAnswerTimeoutUs = 30LL * 1000 * 1000;
 // were recognized for this long: after being called, and after an answer.
 constexpr int64_t kMaxListenUs = 30LL * 1000 * 1000;
 constexpr int64_t kMaxFollowUpUs = 15LL * 1000 * 1000;
-constexpr int64_t kScreenOffUs = 30LL * 1000 * 1000;
+// Choices for how long the panel stays lit after the last touch or conversation. 0: always.
+constexpr int kScreenOffSeconds[] = {15, 30, 60, 120, 300, 0};
+// After a conversation that started on a dark panel. The backlight then fades for up to 0.5 s.
+constexpr int64_t kCalledOffUs = 800 * 1000;
+// How long to wait for a last word before closing the conversation that turned the panel off.
+constexpr int64_t kLastWordUs = 3 * 1000 * 1000;
 constexpr size_t kMaxBody = 8 * 1024;
 
 constexpr uint8_t kTouchAddress = 0x15;  // CST816
@@ -62,8 +68,9 @@ constexpr int kTapPixels = 25;
 constexpr int64_t kLongPressUs = 700 * 1000;
 // How long a touch lights the panel while "do not disturb" is on.
 constexpr int64_t kQuietLitUs = 5 * 1000 * 1000;
-// A panel this dim looks as if it were off, so it is never lit with less.
-constexpr uint8_t kMinBrightness = 30;
+// Below this the panel cannot be told from one that is off, so it is never lit with less.
+constexpr uint8_t kMinBrightness = 10;
+constexpr int kSettingStep = 10;
 // People tap again when the first tap seems to do nothing. That must not end the conversation.
 constexpr int64_t kIgnoreCloseUs = 3 * 1000 * 1000;
 constexpr int64_t kWifiConfirmUs = 5 * 1000 * 1000;
@@ -326,6 +333,33 @@ void DeskDisplay::BuildPages() {
     SetTitle(MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText), "电脑");
     pc_line_ = MakeSmallLabel(page, 206 - kPanelTop, kMuted);
 
+    page = page_fade_[static_cast<int>(Page::kSettings)].obj;
+    SetTitle(MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText), "设置");
+    SetText(MakeSmallLabel(page, 206 - kPanelTop, kMuted), "点一下打开");
+
+    static const struct {
+        Page page;
+        const char* name;
+    } kNumbers[3] = {
+        {Page::kVolume, "音量"}, {Page::kBrightness, "亮度"}, {Page::kScreenOff, "息屏时间"}};
+    for (int i = 0; i < 3; ++i) {
+        page = page_fade_[static_cast<int>(kNumbers[i].page)].obj;
+        SetText(MakeSmallLabel(page, 84 - kPanelTop, kMuted), kNumbers[i].name);
+        setting_values_[i] = MakeBigNumber(page, 130 - kPanelTop);
+        // The outer thirds of the panel are the buttons, see TapSetting().
+        for (const bool more : {false, true}) {
+            auto sign = MakeLabel(page, 40, 44, 0, kMuted);
+            SetText(sign, more ? "+" : "-");
+            lv_obj_align(sign, more ? LV_ALIGN_RIGHT_MID : LV_ALIGN_LEFT_MID, 0, 0);
+        }
+    }
+    setting_unit_ =
+        MakeSmallLabel(page_fade_[static_cast<int>(Page::kScreenOff)].obj, 224 - kPanelTop, kMuted);
+
+    page = page_fade_[static_cast<int>(Page::kQuiet)].obj;
+    quiet_title_ = MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText);
+    quiet_line_ = MakeSmallLabel(page, 206 - kPanelTop, kMuted);
+
     page = page_fade_[static_cast<int>(Page::kWifi)].obj;
     wifi_title_ = MakeLabel(page, 264, LV_SIZE_CONTENT, 0, kText);
     wifi_line_ = MakeSmallLabel(page, 206 - kPanelTop, kMuted);
@@ -457,6 +491,16 @@ void DeskDisplay::SetupUI() {
     if (Settings("display", false).GetInt("brightness", 100) < kMinBrightness) {
         Board::GetInstance().GetBacklight()->SetBrightness(kMinBrightness, true);
     }
+    McpServer::GetInstance().AddTool(
+        "self.screen.turn_off",
+        "Turn the screen off now and end the conversation. Use it when the user asks for a dark "
+        "screen (息屏, 关屏). Saying the assistant's name or touching the screen lights it again.",
+        PropertyList(), [this](const PropertyList&) -> ReturnValue {
+            DisplayLockGuard lock(this);
+            Sleep();
+            return true;
+        });
+    screen_off_s_ = Settings("desk", false).GetInt("off_s", screen_off_s_);
     // Survives a restart, which may happen at night without anyone noticing.
     quiet_ = Settings("desk", false).GetInt("quiet") != 0;
     Application::GetInstance().IgnoreWakeWord(quiet_);
@@ -480,8 +524,9 @@ void DeskDisplay::Animate() {
         fading |= fade.moving();
     }
     // Every page without a gauge of its own shows what the computer hears.
-    const bool mic_ring = resting && volume_until_us_ == 0 && MicOn() &&
-                          (On(Page::kClock) || On(Page::kPc) || On(Page::kWifi) || On(Page::kMic));
+    const bool mic_ring =
+        resting && volume_until_us_ == 0 && MicOn() &&
+        (On(Page::kClock) || On(Page::kPc) || On(Page::kSettings) || On(Page::kMic));
     const bool lively = !resting || mic_ring || fading || now < volume_until_us_ ||
                         now - page_changed_us_ < 1500 * 1000;
     if (now - last_frame_us_ < (lively ? kTalkFrameUs : kRestFrameUs)) {
@@ -531,6 +576,8 @@ void DeskDisplay::Animate() {
     float fill = -1;
     if (volume_until_us_ != 0) {
         fill = volume_value_ / 100.0f;
+    } else if (resting && SettingFill() >= 0) {
+        fill = SettingFill();
     } else if (resting && page_ == static_cast<int>(Page::kProject) && !data_.projects.empty()) {
         const auto& project = data_.projects[item_index_];
         fill = project.total > 0 ? std::min(1.0f, project.done / float(project.total)) : 0.0f;
@@ -596,6 +643,13 @@ void DeskDisplay::UpdateSession(int64_t now) {
         mic_level_ = 0;
         follow_up_ = was_speaking_;
     }
+    if (listening && sleep_ && (was_speaking_ || now - sleep_us_ > kLastWordUs)) {
+        // The state changes later in the main task; do not toggle again before that.
+        was_speaking_ = false;
+        sleep_us_ = now;
+        app.ToggleChatState();
+        return;
+    }
     was_listening_ = listening;
     was_speaking_ = state == kDeviceStateSpeaking;
     if (!listening) {
@@ -620,9 +674,28 @@ bool DeskDisplay::UpdateScreenPower(int64_t now) {
     // So does a microphone that is being recorded: nobody should forget that it is on.
     const bool watching = (On(Page::kPcStats) && pc_.stats().fresh) || UsbMic::Recording() ||
                           pc_.mic() == PcLink::Mic::kOn;
-    const bool setup = Application::GetInstance().GetDeviceState() == kDeviceStateWifiConfiguring;
-    const bool busy = watching || !system_text_.empty() || volume_until_us_ != 0 ||
-                      Application::GetInstance().GetDeviceState() != kDeviceStateIdle;
+    const auto state = Application::GetInstance().GetDeviceState();
+    const bool setup = state == kDeviceStateWifiConfiguring;
+    const bool talking = state == kDeviceStateConnecting || state == kDeviceStateListening ||
+                         state == kDeviceStateSpeaking;
+    if (talking != talking_) {
+        talking_ = talking;
+        if (talking) {
+            // Called again before the panel went dark counts as called in the dark.
+            called_dark_ = called_dark_ || dark_;
+            sleep_ = false;
+        } else {
+            // Back to the page the conversation started on, for as long as after a touch.
+            page_changed_us_ = now;
+            ESP_LOGI(TAG, "Conversation over, %s", called_dark_ ? "going dark" : "staying lit");
+        }
+    }
+    if (touch_down_) {
+        sleep_ = false;
+        called_dark_ = called_dark_ && talking;
+    }
+    const bool busy =
+        watching || !system_text_.empty() || volume_until_us_ != 0 || state != kDeviceStateIdle;
     if (active_us_ == 0 || touch_down_ || (busy && !quiet_) || setup) {
         active_us_ = now;
     }
@@ -634,7 +707,13 @@ bool DeskDisplay::UpdateScreenPower(int64_t now) {
     if (quiet_starting_) {
         active_us_ = now - kQuietLitUs - 1;
     }
-    const bool dark = now - active_us_ > (quiet_ ? kQuietLitUs : kScreenOffUs);
+    int64_t lit_us = screen_off_s_ * 1000LL * 1000;
+    if (quiet_) {
+        lit_us = kQuietLitUs;
+    } else if (called_dark_ && !talking) {
+        lit_us = kCalledOffUs;
+    }
+    const bool dark = (sleep_ && !setup) || (lit_us > 0 && now - active_us_ > lit_us);
     if (dark && !dark_) {
         dark_ = true;
         if (backlight->brightness() > 0) {
@@ -685,6 +764,7 @@ void DeskDisplay::Refresh() {
     if (idle) {
         RenderClock();
         RenderPc();
+        RenderSettings();
     }
     if (idle || setup) {
         RenderWifi();
@@ -852,6 +932,89 @@ void DeskDisplay::RenderWifi() {
     SetText(setup_line_, confirm ? "再点一下退出" : "192.168.4.1");
 }
 
+void DeskDisplay::RenderSettings() {
+    auto& board = Board::GetInstance();
+    if (On(Page::kVolume)) {
+        SetText(setting_values_[0], std::to_string(board.GetAudioCodec()->output_volume()));
+    } else if (On(Page::kBrightness) && !dark_) {
+        SetText(setting_values_[1],
+                std::to_string(Settings("display", false).GetInt("brightness", 75)));
+    } else if (On(Page::kScreenOff)) {
+        const bool minutes = screen_off_s_ >= 60;
+        SetText(setting_values_[2], screen_off_s_ == 0 ? "-"
+                                    : minutes          ? std::to_string(screen_off_s_ / 60)
+                                                       : std::to_string(screen_off_s_));
+        SetText(setting_unit_, screen_off_s_ == 0 ? "不息屏" : minutes ? "分钟" : "秒");
+    } else if (On(Page::kQuiet)) {
+        SetTitle(quiet_title_, quiet_ ? "勿扰已开" : "勿扰已关");
+        SetText(quiet_line_, quiet_ ? "点一下关" : "点一下打开");
+    }
+}
+
+float DeskDisplay::SettingFill() const {
+    if (On(Page::kVolume)) {
+        return Board::GetInstance().GetAudioCodec()->output_volume() / 100.0f;
+    }
+    if (On(Page::kBrightness)) {
+        return Board::GetInstance().GetBacklight()->brightness() / 100.0f;
+    }
+    if (On(Page::kScreenOff)) {
+        const auto choice =
+            std::find(std::begin(kScreenOffSeconds), std::end(kScreenOffSeconds), screen_off_s_);
+        const float count = std::size(kScreenOffSeconds);
+        return std::min(1.0f, (choice - std::begin(kScreenOffSeconds) + 1) / count);
+    }
+    return -1;
+}
+
+// Changes the setting on screen: left is less, right is more. Returns false on other pages.
+// The display lock must be held.
+bool DeskDisplay::TapSetting(int x) {
+    const int step = x < width_ / 3 ? -1 : x > width_ * 2 / 3 ? 1 : 0;
+    auto& board = Board::GetInstance();
+    // To the next multiple of the step, whatever a voice command had set.
+    const auto next = [step](int value, int low) {
+        const int multiple =
+            step > 0 ? value / kSettingStep + 1 : (value + kSettingStep - 1) / kSettingStep - 1;
+        return std::clamp(multiple * kSettingStep, low, 100);
+    };
+    if (On(Page::kVolume)) {
+        if (step != 0) {
+            auto codec = board.GetAudioCodec();
+            codec->SetOutputVolume(next(codec->output_volume(), kMinVolume));
+        }
+    } else if (On(Page::kBrightness)) {
+        if (step != 0) {
+            const int value = Settings("display", false).GetInt("brightness", 75);
+            board.GetBacklight()->SetBrightness(next(value, kMinBrightness), true);
+        }
+    } else if (On(Page::kScreenOff)) {
+        const int last = std::size(kScreenOffSeconds) - 1;
+        const auto choice =
+            std::find(std::begin(kScreenOffSeconds), std::end(kScreenOffSeconds), screen_off_s_);
+        const int index = std::min<int>(choice - std::begin(kScreenOffSeconds), last);
+        if (step != 0) {
+            screen_off_s_ = kScreenOffSeconds[std::clamp(index + step, 0, last)];
+            Settings("desk", true).SetInt("off_s", screen_off_s_);
+        }
+    } else if (On(Page::kQuiet)) {
+        SetQuiet(!quiet_);
+        return true;
+    } else {
+        return false;
+    }
+    page_changed_us_ = esp_timer_get_time();
+    RenderSettings();
+    return true;
+}
+
+// The display lock must be held.
+void DeskDisplay::Sleep() {
+    ESP_LOGI(TAG, "Screen off");
+    sleep_ = true;
+    sleep_us_ = esp_timer_get_time();
+}
+
 // Through the cable when there is a computer at its other end, otherwise over Wi-Fi.
 void DeskDisplay::ToggleMic() {
     const auto state = mic_.state();
@@ -959,9 +1122,20 @@ int DeskDisplay::ItemCount() const {
     return static_cast<int>(count);
 }
 
+DeskDisplay::PageGroup DeskDisplay::GroupOf(int page) {
+    constexpr int kMic = static_cast<int>(Page::kMic), kVolume = static_cast<int>(Page::kVolume);
+    if (page >= kVolume) {
+        return {kVolume, kPageCount - kVolume, static_cast<int>(Page::kSettings)};
+    }
+    if (page >= kMic) {
+        return {kMic, kVolume - kMic, static_cast<int>(Page::kPc)};
+    }
+    return {0, kMic, -1};
+}
+
 bool DeskDisplay::StepsItems() const {
     return Application::GetInstance().GetDeviceState() == kDeviceStateIdle &&
-           system_text_.empty() && (ItemCount() > 0 || page_ >= kMainPages);
+           system_text_.empty() && (ItemCount() > 0 || GroupOf(page_).parent >= 0);
 }
 
 void DeskDisplay::SetPage(int page, int direction) {
@@ -1019,9 +1193,8 @@ void DeskDisplay::RenderData() {
         }
     }
 
-    const bool inside = page_ >= kMainPages;
-    const int first = inside ? kMainPages : 0;
-    const int shown = inside ? kPageCount - kMainPages : kMainPages;
+    const auto group = GroupOf(page_);
+    const int first = group.first, shown = group.count;
     for (int i = 0; i < kPageCount; ++i) {
         const int place = i - first;
         SetHidden(page_dots_[i], place < 0 || place >= shown);
@@ -1115,18 +1288,17 @@ void DeskDisplay::OnSwipe(int direction) {
     if (root_ == nullptr || Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
         return;
     }
-    // Left and right stay inside the computer pages once they are open.
-    const int first = page_ >= kMainPages ? kMainPages : 0;
-    const int count = page_ >= kMainPages ? kPageCount - kMainPages : kMainPages;
-    SetPage(first + (page_ - first + direction + count) % count, direction);
+    const auto group = GroupOf(page_);
+    const int place = (page_ - group.first + direction + group.count) % group.count;
+    SetPage(group.first + place, direction);
 }
 
 // Up or down on the to-do and project pages: the next or previous item, sliding vertically.
 void DeskDisplay::OnStep(int direction) {
     DisplayLockGuard lock(this);
-    if (page_ >= kMainPages) {
+    if (const int parent = GroupOf(page_).parent; parent >= 0) {
         if (direction < 0) {
-            SetPage(static_cast<int>(Page::kPc), -1);
+            SetPage(parent, -1);
         }
         return;
     }
@@ -1145,7 +1317,7 @@ void DeskDisplay::OnStep(int direction) {
     }
 }
 
-void DeskDisplay::OnTap() {
+void DeskDisplay::OnTap(int x) {
     if (TapWifi()) {
         return;
     }
@@ -1157,6 +1329,13 @@ void DeskDisplay::OnTap() {
             Application::GetInstance().GetDeviceState() == kDeviceStateIdle && system_text_.empty();
         if (idle && On(Page::kPc)) {
             SetPage(static_cast<int>(Page::kMic), 1);
+            return;
+        }
+        if (idle && On(Page::kSettings)) {
+            SetPage(static_cast<int>(Page::kVolume), 1);
+            return;
+        }
+        if (idle && TapSetting(x)) {
             return;
         }
         if (idle && On(Page::kMic)) {
@@ -1192,6 +1371,7 @@ void DeskDisplay::OnTap() {
 void DeskDisplay::SetQuiet(bool on) {
     ESP_LOGI(TAG, "Do not disturb: %s", on ? "on" : "off");
     quiet_ = quiet_starting_ = on;
+    sleep_ = called_dark_ = false;
     Application::GetInstance().IgnoreWakeWord(on);
     Settings("desk", true).SetInt("quiet", on);
     SetPage(0, -1);
@@ -1283,7 +1463,7 @@ void DeskDisplay::TouchTask(void* arg) {
                 if (std::abs(dx) >= kSwipePixels && std::abs(dx) > std::abs(dy)) {
                     self->OnSwipe(dx < 0 ? 1 : -1);
                 } else if (std::abs(dx) <= kTapPixels && std::abs(dy) <= kTapPixels) {
-                    self->OnTap();
+                    self->OnTap(x);
                 }
             }
             gesture = Gesture::kNone;
