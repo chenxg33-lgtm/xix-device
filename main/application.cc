@@ -940,6 +940,11 @@ void Application::HandleWakeWordDetectedEvent() {
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
+    if (ignore_wake_word_) {
+        // Detection stops itself after every hit.
+        audio_service_.EnableWakeWordDetection(true);
+        return;
+    }
 
     if (state == kDeviceStateIdle) {
         BeginWakeWordInvoke(wake_word);

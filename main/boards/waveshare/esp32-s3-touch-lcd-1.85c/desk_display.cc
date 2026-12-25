@@ -54,6 +54,8 @@ constexpr gpio_num_t kTouchScl = GPIO_NUM_3;
 constexpr int kSwipePixels = 50;
 constexpr int kTapPixels = 25;
 constexpr int64_t kLongPressUs = 700 * 1000;
+// How long a touch lights the panel while "do not disturb" is on.
+constexpr int64_t kQuietLitUs = 5 * 1000 * 1000;
 constexpr int kPixelsPerVolumeStep = 3;
 constexpr int kMinVolume = 10;
 
@@ -489,7 +491,16 @@ void DeskDisplay::Animate() {
 // Ends the conversation once nobody speaks any more.
 void DeskDisplay::UpdateSession(int64_t now) {
     auto& app = Application::GetInstance();
-    const bool listening = app.GetDeviceState() == kDeviceStateListening;
+    const auto state = app.GetDeviceState();
+    if (quiet_ && (state == kDeviceStateListening || state == kDeviceStateSpeaking)) {
+        // The first toggle interrupts an answer, the next one closes the channel.
+        if (now - quiet_end_us_ > 1000 * 1000) {
+            quiet_end_us_ = now;
+            app.ToggleChatState();
+        }
+        return;
+    }
+    const bool listening = state == kDeviceStateListening;
     if (listening && !was_listening_) {
         listen_since_us_ = heard_us_ = now;
         mic_level_ = 0;
@@ -515,15 +526,20 @@ void DeskDisplay::UpdateSession(int64_t now) {
 bool DeskDisplay::UpdateScreenPower(int64_t now) {
     // The load page is meant to be watched, for as long as the computer reports.
     const bool watching = On(Page::kPcStats) && pc_.stats().fresh;
-    if (active_us_ == 0 || touch_down_ || watching || !system_text_.empty() ||
-        volume_until_us_ != 0 || Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+    const bool busy = watching || !system_text_.empty() || volume_until_us_ != 0 ||
+                      Application::GetInstance().GetDeviceState() != kDeviceStateIdle;
+    if (active_us_ == 0 || touch_down_ || (busy && !quiet_)) {
         active_us_ = now;
     }
+    quiet_starting_ = quiet_starting_ && touch_down_;
     auto backlight = Board::GetInstance().GetBacklight();
     if (backlight == nullptr) {
         return true;
     }
-    const bool dark = now - active_us_ > kScreenOffUs;
+    if (quiet_starting_) {
+        active_us_ = now - kQuietLitUs - 1;
+    }
+    const bool dark = now - active_us_ > (quiet_ ? kQuietLitUs : kScreenOffUs);
     if (dark && !dark_) {
         dark_ = true;
         if (backlight->brightness() > 0) {
@@ -550,17 +566,9 @@ void DeskDisplay::Refresh() {
     if (root_ == nullptr) {
         return;
     }
-    auto& app = Application::GetInstance();
-    const auto state = app.GetDeviceState();
-    if (state == kDeviceStateIdle) {
+    const auto state = Application::GetInstance().GetDeviceState();
+    if (state == kDeviceStateIdle || state == kDeviceStateSpeaking) {
         thinking_ = false;
-        end_requested_ = false;
-    } else if (state == kDeviceStateSpeaking) {
-        thinking_ = false;
-    } else if (state == kDeviceStateListening && end_requested_) {
-        // The long press interrupted the answer first; now the channel can be closed.
-        end_requested_ = false;
-        app.ToggleChatState();
     }
 
     // Errors and Wi-Fi setup instructions arrive as system messages and must stay readable.
@@ -737,7 +745,9 @@ void DeskDisplay::RenderClock() {
     // One line only: what needs attention, otherwise the date.
     const int64_t now_us = esp_timer_get_time();
     uint32_t color = kMuted;
-    if (!data_.valid || now_us - last_ok_us_ > kStaleUs) {
+    if (quiet_) {
+        line = "勿扰中 长按恢复";
+    } else if (!data_.valid || now_us - last_ok_us_ > kStaleUs) {
         line = "Iris 未连上";
     } else if (data_.waiting > 0) {
         line = std::to_string(data_.waiting) + " 件等你";
@@ -961,6 +971,9 @@ void DeskDisplay::OnTap() {
             RenderPc();
             return;
         }
+        if (quiet_) {
+            return;
+        }
         if (StepsItems() && ItemCount() > 0) {
             question = page_ == static_cast<int>(Page::kTasks)
                            ? "说说这件事：" + data_.tasks[item_index_].title
@@ -977,15 +990,12 @@ void DeskDisplay::OnTap() {
 }
 
 void DeskDisplay::OnLongPress() {
-    auto& app = Application::GetInstance();
-    const auto state = app.GetDeviceState();
-    if (state == kDeviceStateSpeaking) {
-        DisplayLockGuard lock(this);
-        end_requested_ = true;
-        app.ToggleChatState();
-    } else if (state == kDeviceStateListening) {
-        app.ToggleChatState();
-    }
+    DisplayLockGuard lock(this);
+    quiet_ = quiet_starting_ = !quiet_;
+    ESP_LOGI(TAG, "Do not disturb: %s", quiet_ ? "on" : "off");
+    Application::GetInstance().IgnoreWakeWord(quiet_);
+    SetPage(0, -1);
+    Refresh();
 }
 
 void DeskDisplay::OnVolumeDrag(int volume, bool done) {
@@ -1044,7 +1054,7 @@ void DeskDisplay::StartTouch(i2c_master_bus_handle_t bus) {
 
 void DeskDisplay::TouchTask(void* arg) {
     auto self = static_cast<DeskDisplay*>(arg);
-    enum class Gesture { kNone, kPending, kVolume, kDone };
+    enum class Gesture { kNone, kPending, kLighting, kVolume, kDone };
     auto gesture = Gesture::kNone;
     int start_x = 0, start_y = 0, x = 0, y = 0;
     int start_volume = 0, volume = 0;
@@ -1084,8 +1094,8 @@ void DeskDisplay::TouchTask(void* arg) {
         self->touch_x_ = x;
         self->touch_y_ = y;
         if (gesture == Gesture::kNone) {
-            // The touch that lights a dark panel does nothing else.
-            gesture = self->dark_ ? Gesture::kDone : Gesture::kPending;
+            // The touch that lights a dark panel does nothing else, unless it is a long one.
+            gesture = self->dark_ ? Gesture::kLighting : Gesture::kPending;
             start_x = x;
             start_y = y;
             start_us = esp_timer_get_time();
@@ -1093,6 +1103,12 @@ void DeskDisplay::TouchTask(void* arg) {
         }
         self->touch_down_ = true;
         const int dx = x - start_x, dy = y - start_y;
+        const bool still = std::abs(dx) <= kTapPixels && std::abs(dy) <= kTapPixels;
+        if ((gesture == Gesture::kPending || gesture == Gesture::kLighting) && still &&
+            esp_timer_get_time() - start_us >= kLongPressUs) {
+            gesture = Gesture::kDone;
+            self->OnLongPress();
+        }
         if (gesture == Gesture::kPending) {
             const bool vertical = std::abs(dy) >= kSwipePixels && std::abs(dy) > std::abs(dx) * 2;
             bool steps_items = false;
@@ -1106,10 +1122,6 @@ void DeskDisplay::TouchTask(void* arg) {
             } else if (vertical) {
                 gesture = Gesture::kVolume;
                 start_y = y;
-            } else if (std::abs(dx) <= kTapPixels && std::abs(dy) <= kTapPixels &&
-                       esp_timer_get_time() - start_us >= kLongPressUs) {
-                gesture = Gesture::kDone;
-                self->OnLongPress();
             }
         }
         if (gesture == Gesture::kVolume) {

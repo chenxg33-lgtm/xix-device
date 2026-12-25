@@ -23,7 +23,7 @@
 //
 // Touch: tap talks, interrupts or asks about the item on screen; swiping sideways changes the
 // page; swiping up or down steps through to-dos or projects, and changes the volume elsewhere;
-// a long press ends the conversation.
+// a long press turns the panel off and "do not disturb" on or off, ending any conversation.
 class DeskDisplay : public SpiLcdDisplay {
 public:
     DeskDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel, int width,
@@ -146,6 +146,10 @@ private:
     // All fields below are guarded by the display lock.
     std::unique_ptr<ParticleOrb> orb_;
     Data data_;
+    // Do not disturb: the panel stays dark and neither the name nor a tap starts a conversation.
+    bool quiet_ = false;
+    bool quiet_starting_ = false;  // the finger that asked for it is still down
+    int64_t quiet_end_us_ = 0;
     PcLink pc_;
     UsbMic mic_;
     int page_ = 0;
@@ -174,7 +178,6 @@ private:
     bool caption_from_user_ = false;
     int64_t caption_start_us_ = 0;
     bool thinking_ = false;
-    bool end_requested_ = false;
     bool was_listening_ = false;
     int64_t listen_since_us_ = 0;
     int64_t heard_us_ = 0;
