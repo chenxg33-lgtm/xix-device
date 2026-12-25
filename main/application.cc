@@ -889,6 +889,7 @@ void Application::StartCaptureWhileConnecting() {
     ConfigureWakeWordForListening();
     // After EnableVoiceProcessing, which clears the playback queue
     audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+    ESP_LOGI(TAG, "Capturing while connecting");
 #endif
 }
 
@@ -974,10 +975,10 @@ void Application::HandleWakeWordDetectedEvent() {
     }
 
     if (state == kDeviceStateIdle) {
-        BeginWakeWordInvoke(wake_word);
+        BeginWakeWordInvoke(wake_word, true);
     } else if (state == kDeviceStateNotifying) {
         StopNotification();
-        BeginWakeWordInvoke(wake_word);
+        BeginWakeWordInvoke(wake_word, true);
     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
         AbortSpeaking(kAbortReasonWakeWordDetected);
         // Clear send queue to avoid sending residues to server
@@ -1001,7 +1002,7 @@ void Application::HandleWakeWordDetectedEvent() {
     }
 }
 
-void Application::BeginWakeWordInvoke(const std::string& wake_word) {
+void Application::BeginWakeWordInvoke(const std::string& wake_word, bool spoken) {
     // Must run in the main task with the device in idle state
 #if !CONFIG_CAPTURE_WHILE_CONNECTING
     audio_service_.EncodeWakeWord();
@@ -1017,7 +1018,9 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word) {
         return;
     }
 
-    StartCaptureWhileConnecting();
+    if (spoken) {
+        StartCaptureWhileConnecting();
+    }
     if (!protocol_->IsAudioChannelOpened()) {
         // Schedule to let the state change be processed first (UI update),
         // then continue with OpenAudioChannel which may block for ~1 second
@@ -1050,6 +1053,10 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
 #if CONFIG_CAPTURE_WHILE_CONNECTING
+    if (!audio_service_.IsAudioProcessorRunning()) {
+        // Not spoken: a question picked on the screen, which the server is to answer.
+        protocol_->SendWakeWordDetected(wake_word);
+    }
     SendCaptureAndListen(GetDefaultListeningMode());
 #elif CONFIG_SEND_WAKE_WORD_DATA
     // Encode and send the wake word data to the server
@@ -1419,14 +1426,14 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
         // callbacks), so schedule the invocation instead of running it here
         Schedule([this, wake_word]() {
             if (GetDeviceState() == kDeviceStateIdle) {
-                BeginWakeWordInvoke(wake_word);
+                BeginWakeWordInvoke(wake_word, false);
             }
         });
     } else if (state == kDeviceStateNotifying) {
         Schedule([this, wake_word]() {
             if (GetDeviceState() == kDeviceStateNotifying) {
                 StopNotification();
-                BeginWakeWordInvoke(wake_word);
+                BeginWakeWordInvoke(wake_word, false);
             }
         });
     } else if (state == kDeviceStateSpeaking) {

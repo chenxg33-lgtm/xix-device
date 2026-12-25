@@ -179,7 +179,7 @@ private:
     void ContinueOpenAudioChannel(ListeningMode mode);
     void StartCaptureWhileConnecting();
     void SendCaptureAndListen(ListeningMode mode);
-    void BeginWakeWordInvoke(const std::string& wake_word);
+    void BeginWakeWordInvoke(const std::string& wake_word, bool spoken);
     void ContinueWakeWordInvoke(const std::string& wake_word);
     void StartListeningAudio();
     void ConfigureWakeWordForListening();
