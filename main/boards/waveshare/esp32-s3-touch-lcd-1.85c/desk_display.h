@@ -84,6 +84,7 @@ private:
     };
 
     lv_obj_t* MakeLayer(lv_obj_t* parent, bool opaque);
+    lv_obj_t* MakePanel(lv_obj_t* parent);
     lv_obj_t* MakeLabel(lv_obj_t* parent, int width, int height, int y, uint32_t color);
     lv_obj_t* MakeSmallLabel(lv_obj_t* parent, int y, uint32_t color);
     lv_obj_t* MakeBigNumber(lv_obj_t* parent, int y);
@@ -98,6 +99,8 @@ private:
     void RenderData();
     void RenderCaption();
     void Animate();
+    void UpdateSession(int64_t now);
+    bool UpdateScreenPower(int64_t now);
     float ReadLevel(bool playback);
     void SetCaption(const std::string& text, bool from_user);
 
@@ -161,9 +164,19 @@ private:
     int64_t caption_start_us_ = 0;
     bool thinking_ = false;
     bool end_requested_ = false;
+    bool was_listening_ = false;
+    int64_t listen_since_us_ = 0;
+    int64_t heard_us_ = 0;
+    int64_t active_us_ = 0;
+    uint8_t lit_brightness_ = 75;
     float level_floor_[2] = {};
     float level_peak_[2] = {};
 
+    // Shared with the touch task without the display lock, which is held while a frame renders.
+    std::atomic<bool> dark_{false};
+    std::atomic<bool> touch_down_{false};
+    std::atomic<int> touch_x_{0};
+    std::atomic<int> touch_y_{0};
     i2c_master_dev_handle_t touch_ = nullptr;
 };
 

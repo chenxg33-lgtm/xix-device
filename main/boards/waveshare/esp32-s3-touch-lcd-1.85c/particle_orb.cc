@@ -83,31 +83,118 @@ void ParticleOrb::SetRingShares(float waiting, float doing, float stuck) {
     }
 }
 
-void ParticleOrb::DrawGlow(float cx, float cy, float radius, const Color& color, float strength) {
-    if (strength <= 0.01f) {
+void ParticleOrb::Box::Add(int left, int top, int right, int bottom) {
+    if (empty()) {
+        *this = {left, top, right, bottom};
         return;
     }
+    x1 = std::min(x1, left);
+    y1 = std::min(y1, top);
+    x2 = std::max(x2, right);
+    y2 = std::max(y2, bottom);
+}
+
+ParticleOrb::Glow ParticleOrb::MakeGlow(float cx, float cy, float radius, const Color& color,
+                                        float strength) const {
+    const int r = static_cast<int>(radius);
+    return {static_cast<int>(cx),
+            static_cast<int>(cy),
+            r,
+            r * r,
+            (255 << 12) / std::max(1, r * r),
+            static_cast<int>(color.r * strength * 31 * 16),
+            static_cast<int>(color.g * strength * 63 * 16),
+            static_cast<int>(color.b * strength * 31 * 16)};
+}
+
+// Writes all glows in one pass over the cleared buffer. The gradients are smooth, so they are
+// evaluated once per 2x2 block; the dithering stays per pixel. The buffer size is even.
+void ParticleOrb::DrawGlows(const Glow* glows, int count) {
     // Ordered dithering hides RGB565 banding in the dark gradient.
     static const uint8_t kBayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
-    const int r = static_cast<int>(color.r * strength * 31 * 16);
-    const int g = static_cast<int>(color.g * strength * 63 * 16);
-    const int b = static_cast<int>(color.b * strength * 31 * 16);
-    const int icx = static_cast<int>(cx), icy = static_cast<int>(cy);
-    const int rad = static_cast<int>(radius);
-    const int rad2 = rad * rad;
-    const int scale = (255 << 12) / std::max(1, rad2);
-    for (int y = std::max(0, icy - rad); y < std::min(size_, icy + rad); ++y) {
-        const int dy2 = (y - icy) * (y - icy);
-        uint16_t* row = pixels_ + y * size_;
-        for (int x = std::max(0, icx - rad); x < std::min(size_, icx + rad); ++x) {
-            const int d2 = (x - icx) * (x - icx) + dy2;
-            if (d2 >= rad2) {
+    Box box = {0, 0, -1, -1};
+    for (int i = 0; i < count; ++i) {
+        const Glow& glow = glows[i];
+        box.Add(glow.x - glow.radius, glow.y - glow.radius, glow.x + glow.radius,
+                glow.y + glow.radius);
+    }
+    box = {std::max(0, box.x1) & ~1, std::max(0, box.y1) & ~1, std::min(size_ - 1, box.x2),
+           std::min(size_ - 1, box.y2)};
+    if (box.empty()) {
+        return;
+    }
+    drawn_.Add(box.x1, box.y1, std::min(size_ - 1, box.x2 | 1), std::min(size_ - 1, box.y2 | 1));
+    for (int y = box.y1; y <= box.y2; y += 2) {
+        for (int x = box.x1; x <= box.x2; x += 2) {
+            int r = 0, g = 0, b = 0;
+            for (int i = 0; i < count; ++i) {
+                const Glow& glow = glows[i];
+                const int dx = x - glow.x, dy = y - glow.y;
+                const int d2 = dx * dx + dy * dy;
+                if (d2 < glow.radius2) {
+                    const int v = glow_[(d2 * glow.scale) >> 12];
+                    r += glow.r * v;
+                    g += glow.g * v;
+                    b += glow.b * v;
+                }
+            }
+            if ((r | g | b) == 0) {
                 continue;
             }
-            const int v = glow_[(d2 * scale) >> 12];
-            const int dither = kBayer[((y & 3) << 2) | (x & 3)] * 255;
-            row[x] = AddPixel(row[x], (r * v + dither) >> 12, (g * v + dither) >> 12,
-                              (b * v + dither) >> 12);
+            const uint8_t* bayer = kBayer + ((y & 3) << 2) + (x & 3);
+            uint16_t* out = pixels_ + y * size_ + x;
+            const int offsets[4] = {0, 1, size_, size_ + 1};
+            const int cells[4] = {0, 1, 4, 5};
+            for (int k = 0; k < 4; ++k) {
+                const int dither = bayer[cells[k]] * 255;
+                out[offsets[k]] = static_cast<uint16_t>((std::min((r + dither) >> 12, 31) << 11) |
+                                                        (std::min((g + dither) >> 12, 63) << 5) |
+                                                        std::min((b + dither) >> 12, 31));
+            }
+        }
+    }
+}
+
+// Half width of the untouched middle of a row while only the ring is drawn.
+int ParticleOrb::RimInset(int y) const {
+    const float inner = 148.0f * size_ / 360.0f;
+    const float dy = std::fabs(y - size_ * 0.5f);
+    return dy >= inner ? 0 : static_cast<int>(std::sqrt(inner * inner - dy * dy));
+}
+
+// Erases what the last frame drew.
+void ParticleOrb::Clear() {
+    for (int y = drawn_.y1; y <= drawn_.y2; ++y) {
+        uint16_t* row = pixels_ + y * size_;
+        const int inset = was_rim_only_ ? RimInset(y) : 0;
+        if (inset == 0) {
+            std::memset(row + drawn_.x1, 0, (drawn_.x2 - drawn_.x1 + 1) * sizeof(uint16_t));
+        } else {
+            const int side = size_ / 2 - inset;
+            std::memset(row, 0, side * sizeof(uint16_t));
+            std::memset(row + size_ - side, 0, side * sizeof(uint16_t));
+        }
+    }
+}
+
+void ParticleOrb::ForEachDirty(const std::function<void(int, int, int, int)>& report) const {
+    if (dirty_.empty()) {
+        return;
+    }
+    if (!rim_only_ || !was_rim_only_) {
+        report(dirty_.x1, dirty_.y1, dirty_.x2, dirty_.y2);
+        return;
+    }
+    // Bands that follow the circle. Few enough to fit LVGL's list of 32 areas.
+    constexpr int kBands = 12;
+    for (int i = 0; i < kBands; ++i) {
+        const int y1 = size_ * i / kBands, y2 = size_ * (i + 1) / kBands - 1;
+        const int inset = std::min(RimInset(y1), RimInset(y2));
+        if (inset == 0) {
+            report(0, y1, size_ - 1, y2);
+        } else {
+            report(0, y1, size_ / 2 - inset, y2);
+            report(size_ / 2 + inset - 1, y1, size_ - 1, y2);
         }
     }
 }
@@ -118,6 +205,7 @@ void ParticleOrb::DrawParticle(float x, float y, int radius, const Color& color,
     if (cx < radius || cy < radius || cx >= size_ - radius || cy >= size_ - radius) {
         return;
     }
+    drawn_.Add(cx - radius, cy - radius, cx + radius, cy + radius);
     const int r = static_cast<int>(std::min(1.0f, color.r * strength) * 31);
     const int g = static_cast<int>(std::min(1.0f, color.g * strength) * 63);
     const int b = static_cast<int>(std::min(1.0f, color.b * strength) * 31);
@@ -177,7 +265,15 @@ void ParticleOrb::Step(float dt) {
     // A filled ring must stay put so that the lit arc is readable.
     ring_spin_ += dt * 0.05f * (1.0f - std::max(fill_mix_, shares_mix_));
 
-    std::memset(pixels_, 0, static_cast<size_t>(size_) * size_ * sizeof(uint16_t));
+    was_rim_only_ = rim_only_;
+    Clear();
+    const Box erased = drawn_;
+    drawn_ = {0, 0, -1, -1};
+    // The finger pushes particles inwards, so the rim is only predictable without it.
+    rim_only_ = ring && gather_ < 0.004f && push_ < 0.02f;
+    if (rim_only_) {
+        gather_ = 0;
+    }
 
     const float scale = size_ / 360.0f;
     const float center = size_ * 0.5f;
@@ -186,12 +282,19 @@ void ParticleOrb::Step(float dt) {
     const float pulse = mode_ == Mode::kThinking ? 0.80f + 0.05f * std::sin(time_ * 6.0f) : 1.0f;
     const float orb_radius = 114.0f * scale * (pulse + breathe + level_ * 0.20f);
     // Three drifting lights inside the sphere; they spread and brighten with the voice.
-    for (int i = 0; i < 3; ++i) {
-        const float a = time_ * (0.9f + 0.25f * i) * (i == 1 ? -1.0f : 1.0f) + i * 2.1f;
-        const float reach = orb_radius * (0.30f + 0.22f * level_);
-        DrawGlow(center + Sin(a + kPi / 2) * reach, orb_y + Sin(a * 1.3f) * reach * 0.8f,
-                 orb_radius * (0.86f + 0.12f * Sin(time_ * 1.9f + i * 2.0f)), palette_[i],
-                 gather_ * gather_ * (0.32f + 0.42f * level_) * (1.0f - 0.50f * veil_));
+    const float glow_strength =
+        gather_ * gather_ * (0.32f + 0.42f * level_) * (1.0f - 0.50f * veil_);
+    if (glow_strength > 0.01f) {
+        Glow glows[3];
+        for (int i = 0; i < 3; ++i) {
+            const float a = time_ * (0.9f + 0.25f * i) * (i == 1 ? -1.0f : 1.0f) + i * 2.1f;
+            const float reach = orb_radius * (0.30f + 0.22f * level_);
+            glows[i] =
+                MakeGlow(center + Sin(a + kPi / 2) * reach, orb_y + Sin(a * 1.3f) * reach * 0.8f,
+                         orb_radius * (0.86f + 0.12f * Sin(time_ * 1.9f + i * 2.0f)), palette_[i],
+                         glow_strength);
+        }
+        DrawGlows(glows, 3);
     }
 
     const float sin_spin = std::sin(spin_), cos_spin = std::cos(spin_);
@@ -290,5 +393,9 @@ void ParticleOrb::Step(float dt) {
                                       : Mix(palette_[2], palette_[1], hue * 2.0f - 1.0f);
         const Color body = Mix(tint, {1.0f, 1.0f, 1.0f}, 0.35f * depth * ease);
         DrawParticle(x, y, size, Mix(body, share_tint, shares_mix_ * (1.0f - ease)), strength);
+    }
+    dirty_ = drawn_;
+    if (!erased.empty()) {
+        dirty_.Add(erased.x1, erased.y1, erased.x2, erased.y2);
     }
 }
