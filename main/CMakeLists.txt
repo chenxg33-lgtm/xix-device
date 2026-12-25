@@ -1018,6 +1018,10 @@ if(CONFIG_USE_DESK_DISPLAY)
         "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/particle_orb.cc"
         PROPERTIES COMPILE_OPTIONS "-O2"
     )
+    if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+        idf_component_get_property(lvgl_lib lvgl__lvgl COMPONENT_LIB)
+        target_compile_options(${lvgl_lib} PRIVATE -O2)
+    endif()
 endif()
 
 # Select one audio engine for each chip family

@@ -22,7 +22,12 @@ inline uint16_t AddPixel(uint16_t dst, int r, int g, int b) {
 }
 }  // namespace
 
-ParticleOrb::ParticleOrb(uint16_t* pixels, int size) : pixels_(pixels), size_(size) {
+ParticleOrb::ParticleOrb(uint16_t* pixels, int size)
+    : pixels_(pixels),
+      size_(size),
+      full_pixels_(pixels),
+      full_size_(size),
+      half_pixels_((size / 2) * (size / 2)) {
     particles_.reserve(kCount);
     for (int i = 0; i < kCount; ++i) {
         // Fibonacci sphere: even coverage without storing a mesh.
@@ -210,6 +215,22 @@ void ParticleOrb::DrawGlows(const Glow* glows, int count) {
     }
 }
 
+// Copies part of the half-size picture to the panel's buffer, every pixel twice in both directions.
+void ParticleOrb::Enlarge(const Box& box) {
+    constexpr int kMaxWidth = 180;
+    uint32_t line[kMaxWidth];
+    const int width = std::min(box.x2 - box.x1 + 1, kMaxWidth);
+    for (int y = box.y1; y <= box.y2; ++y) {
+        const uint16_t* from = half_pixels_.data() + y * (full_size_ / 2) + box.x1;
+        for (int x = 0; x < width; ++x) {
+            line[x] = from[x] * 0x10001u;
+        }
+        uint16_t* to = full_pixels_ + y * 2 * full_size_ + box.x1 * 2;
+        std::memcpy(to, line, width * sizeof(uint32_t));
+        std::memcpy(to + full_size_, line, width * sizeof(uint32_t));
+    }
+}
+
 // Half width of the untouched middle of a row while only the ring is drawn.
 int ParticleOrb::RimInset(int y) const {
     const float inner = 148.0f * size_ / 360.0f;
@@ -329,6 +350,15 @@ void ParticleOrb::Step(float dt) {
     if (rim_only_) {
         gather_ = 0;
     }
+    const bool half = gather_ > 0.004f;
+    const bool switched = half != (size_ != full_size_);
+    if (switched) {
+        // The buffer that is taken into use was erased when it was left, except for the
+        // enlarged copy in the full one.
+        pixels_ = half ? half_pixels_.data() : full_pixels_;
+        size_ = half ? full_size_ / 2 : full_size_;
+        std::memset(full_pixels_, 0, full_size_ * full_size_ * sizeof(uint16_t));
+    }
 
     const float scale = size_ / 360.0f;
     const float center = size_ * 0.5f;
@@ -398,7 +428,7 @@ void ParticleOrb::Step(float dt) {
         y += Sin(angle + kPi / 2) * swirl;
 
         if (push_ > 0.02f) {
-            const float dx = x - touch_x_, dy = y - touch_y_;
+            const float dx = x - touch_x_ * scale, dy = y - touch_y_ * scale;
             const float d2 = dx * dx + dy * dy;
             if (d2 < push_radius * push_radius) {
                 const float d = std::sqrt(d2) + 0.01f;
@@ -439,7 +469,14 @@ void ParticleOrb::Step(float dt) {
         DrawParticle(x, y, size, Mix(body, share_tint, shares_mix_ * (1.0f - ease)), strength);
     }
     dirty_ = drawn_;
-    if (!erased.empty()) {
+    if (!erased.empty() && !switched) {
         dirty_.Add(erased.x1, erased.y1, erased.x2, erased.y2);
+    }
+    if (half && !dirty_.empty()) {
+        Enlarge(dirty_);
+        dirty_ = {dirty_.x1 * 2, dirty_.y1 * 2, dirty_.x2 * 2 + 1, dirty_.y2 * 2 + 1};
+    }
+    if (switched) {
+        dirty_ = {0, 0, full_size_ - 1, full_size_ - 1};
     }
 }

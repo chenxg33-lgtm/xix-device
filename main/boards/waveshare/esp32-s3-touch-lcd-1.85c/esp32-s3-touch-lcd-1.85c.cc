@@ -10,6 +10,9 @@
 #include "button.h"
 #include "config.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <vector>
 #include <esp_log.h>
 #include "i2c_device.h"
 #include <driver/i2c_master.h>
@@ -227,10 +230,38 @@ protected:
         return NoAudioCodecSimplex::Write(data, samples);
     }
     int Read(int16_t* dest, int samples) override {
-        const int read = NoAudioCodecSimplex::Read(dest, samples);
-        DeskDisplay::FeedAudio(false, dest, read);
-        return read;
+        samples = ReadLimited(dest, samples);
+        DeskDisplay::FeedAudio(false, dest, samples);
+        return samples;
     }
+
+private:
+    // Like the base class, but a loud voice close to the microphone is turned down instead of
+    // clipped: clipped speech is what the wake word engine recognizes worst.
+    int ReadLimited(int16_t* dest, int samples) {
+        constexpr float kCeiling = 26000;
+        raw_.resize(samples);
+        size_t bytes_read = 0;
+        if (i2s_channel_read(rx_handle_, raw_.data(), samples * sizeof(int32_t), &bytes_read,
+                             200) != ESP_OK) {
+            return 0;
+        }
+        samples = bytes_read / sizeof(int32_t);
+        int32_t peak = 1;
+        for (int i = 0; i < samples; ++i) {
+            raw_[i] >>= 12;
+            peak = std::max(peak, std::abs(raw_[i]));
+        }
+        // Turns down at once and recovers within about a second.
+        gain_ = std::min(gain_ + (1.0f - gain_) * samples / 8000.0f, kCeiling / peak);
+        for (int i = 0; i < samples; ++i) {
+            dest[i] = static_cast<int16_t>(raw_[i] * gain_);
+        }
+        return samples;
+    }
+
+    std::vector<int32_t> raw_;
+    float gain_ = 1.0f;
 };
 #else
 using SimplexCodec = NoAudioCodecSimplex;

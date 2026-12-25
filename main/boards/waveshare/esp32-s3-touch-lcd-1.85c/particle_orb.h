@@ -42,7 +42,7 @@ public:
 
 private:
     static constexpr int kCount = 560;
-    static constexpr int kMinRadius = 2;
+    static constexpr int kMinRadius = 1;
     static constexpr int kMaxRadius = 6;
 
     struct Color {
@@ -70,8 +70,15 @@ private:
     void Clear();
     void DrawParticle(float x, float y, int radius, const Color& color, float strength);
 
+    void Enlarge(const Box& box);
+
+    // What is being drawn into. The sphere covers most of the panel, so it is drawn at half the
+    // resolution and enlarged, which is about three times faster; the thin ring stays sharp.
     uint16_t* pixels_;
     int size_;
+    uint16_t* const full_pixels_;
+    const int full_size_;
+    std::vector<uint16_t> half_pixels_;
     std::vector<Particle> particles_;
     std::vector<uint8_t> kernels_[kMaxRadius + 1];
     uint8_t glow_[256];
