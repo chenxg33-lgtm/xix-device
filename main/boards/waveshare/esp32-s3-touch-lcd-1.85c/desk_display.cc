@@ -1176,14 +1176,15 @@ void DeskDisplay::RenderData() {
     // The page being left keeps its own item, so only the current page is redrawn.
     if (page_ == static_cast<int>(Page::kTasks)) {
         if (data_.tasks.empty()) {
-            SetTitle(task_title_, data_.valid ? "没有等你的事" : "还没有数据");
+            SetTitle(task_title_, data_.valid ? "没有待办" : "还没有数据");
             SetText(task_state_, "");
         } else {
             const auto& task = data_.tasks[item_index_];
-            const bool stuck = task.state == "stuck", doing = task.state == "in_progress";
+            const bool stuck = task.state == "stuck", doing = task.state == "in_progress",
+                       waiting = task.state == "waiting_me";
             SetTitle(task_title_, task.title);
-            SetText(task_state_, stuck ? "卡住" : doing ? "在做" : "等你");
-            SetColor(task_state_, stuck ? kRed : doing ? kMuted : kAmber);
+            SetText(task_state_, stuck ? "卡住" : doing ? "在做" : waiting ? "等你" : "待办");
+            SetColor(task_state_, stuck ? kRed : waiting ? kAmber : kMuted);
         }
     } else if (page_ == static_cast<int>(Page::kProject)) {
         if (data_.projects.empty()) {
