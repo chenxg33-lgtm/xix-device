@@ -199,6 +199,19 @@ class BoardTest(unittest.TestCase):
 
 
 class PageTest(unittest.TestCase):
+    def test_ends_when_the_page_is_closed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = trainer.App(folder, Board(("127.0.0.1", 9)))
+            for _ in range(trainer.UNWATCHED_SECONDS):
+                self.assertTrue(app.second())
+            app.state()  # the page asks again
+            self.assertTrue(app.second())
+            app.training = {"share": 0, "stop": False}
+            for _ in range(trainer.UNWATCHED_SECONDS * 2):
+                self.assertTrue(app.second())
+            app.training = None
+            self.assertFalse(all(app.second() for _ in range(trainer.UNWATCHED_SECONDS + 1)))
+
     def test_only_answers_its_own_page(self):
         with tempfile.TemporaryDirectory() as folder:
             app = trainer.App(folder, Board(("127.0.0.1", 9)))
