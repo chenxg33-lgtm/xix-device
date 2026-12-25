@@ -167,6 +167,7 @@ private:
     bool was_listening_ = false;
     int64_t listen_since_us_ = 0;
     int64_t heard_us_ = 0;
+    float mic_level_ = 0;
     int64_t active_us_ = 0;
     uint8_t lit_brightness_ = 75;
     float level_floor_[2] = {};
