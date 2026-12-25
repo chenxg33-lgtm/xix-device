@@ -132,6 +132,9 @@ void UsbMic::Task(void* arg) {
             mic->state_ = State::kNoComputer;
         }
         mic->Detach();
+        if (!mic->wanted_ && mic->state_ != State::kNoComputer) {
+            mic->state_ = State::kOff;
+        }
     }
 }
 
