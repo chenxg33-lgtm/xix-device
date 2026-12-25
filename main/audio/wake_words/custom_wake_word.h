@@ -89,6 +89,8 @@ private:
     std::vector<uint8_t> net_model_;
     uint32_t net_revision_ = 0;
     float net_best_ = 0;  // highest score since the last report
+    Loudness loudness_;
+    bool too_quiet_ = false;  // the current sound was already reported as not loud enough
     int net_steps_ = 0;
     bool LoadNet();
     void FeedNet();

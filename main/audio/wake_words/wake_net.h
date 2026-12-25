@@ -1,6 +1,7 @@
 #ifndef WAKE_NET_H
 #define WAKE_NET_H
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -60,6 +61,27 @@ private:
     bool floor_known_ = false;
     bool odd_ = false;
     std::vector<float> in_, out_, skip_;
+};
+
+// How much louder the last second is than the room before it. The network only sees sounds relative
+// to the background, so in a quiet room it also hears things nobody would call speech.
+class Loudness {
+public:
+    // Takes WakeNet::kHop samples.
+    void Feed(const int16_t* samples);
+    struct Levels {
+        float sound = 0;  // the loudest tenth of a second of the last second
+        float room = 0;   // the quieter moments of the five seconds before
+    };
+    // Both 0 while too little was heard.
+    Levels Measure() const;
+    // Whether somebody may have called out just now.
+    static bool Called(const Levels& levels);
+
+private:
+    static constexpr int kRecent = 50, kRoom = 250;  // frames
+    std::array<float, kRecent + kRoom> levels_ = {};
+    int next_ = 0, filled_ = 0;
 };
 
 #endif

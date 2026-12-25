@@ -251,3 +251,39 @@ bool WakeNet::Feed(const int16_t* samples, float* score) {
     Features(samples_.data(), features);
     return Run(features, score);
 }
+
+void Loudness::Feed(const int16_t* samples) {
+    float sum = 0, squares = 0;
+    for (int i = 0; i < WakeNet::kHop; ++i) {
+        sum += samples[i];
+        squares += static_cast<float>(samples[i]) * samples[i];
+    }
+    const float mean = sum / WakeNet::kHop;
+    levels_[next_] = std::sqrt(std::max(0.0f, squares / WakeNet::kHop - mean * mean));
+    next_ = (next_ + 1) % levels_.size();
+    filled_ = std::min<int>(filled_ + 1, levels_.size());
+}
+
+Loudness::Levels Loudness::Measure() const {
+    const int room = filled_ - kRecent;
+    if (room < kRecent / 2) {
+        return {};
+    }
+    std::vector<float> levels(filled_);
+    for (int i = 0; i < filled_; ++i) {
+        levels[i] = levels_[(next_ + levels_.size() - filled_ + i) % levels_.size()];
+    }
+    const auto loud = levels.begin() + room + kRecent - 5;
+    std::nth_element(levels.begin() + room, loud, levels.end());
+    const auto quiet = levels.begin() + room / 4;
+    std::nth_element(levels.begin(), quiet, levels.begin() + room);
+    return {*loud, *quiet};
+}
+
+bool Loudness::Called(const Levels& levels) {
+    // With music or voices around, the name cannot be four times as loud, but it is loud. Names
+    // called at the board measure 500 and more, sounds of an empty room up to about 200.
+    constexpr float kLoud = 500;
+    const float room = std::max(levels.room, 1.0f);
+    return levels.sound >= 4 * room || (levels.sound >= kLoud && levels.sound >= 2 * room);
+}
