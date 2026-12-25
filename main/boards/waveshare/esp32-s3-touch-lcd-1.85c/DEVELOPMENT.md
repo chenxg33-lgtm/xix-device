@@ -41,6 +41,8 @@ esptool --chip esp32s3 --port COMx write-flash --flash-mode dio --flash-freq 80m
 | `Capturing while connecting` | 已响提示音并开始录音，同时在连服务器 |
 | `WebSocket handshake done, cost=` | 连服务器用了多少毫秒，几千就是网络慢 |
 | `Nobody is speaking` | 没人说话，自动结束对话 |
+| `Conversation over, going dark/staying lit` | 对话结束后马上息屏，还是回到原来的页面 |
+| `Screen off` | 语音息屏 |
 | `Do not disturb: on/off` | 勿扰开关 |
 | `PcLink: Receiving computer load` | 收到电脑的数据 |
 | `PcLink: Microphone over Wi-Fi: on/off` | Wi-Fi 麦克风开关 |

@@ -23,6 +23,7 @@
 //
 // Touch: tap talks, interrupts or asks about the item on screen; swiping sideways changes the
 // page; swiping up or down steps through to-dos or projects, and changes the volume elsewhere;
+// the computer and settings pages open more pages with a tap, and swiping down leaves them;
 // a long press turns the panel off and "do not disturb" on or off, ending any conversation.
 class DeskDisplay : public SpiLcdDisplay {
 public:
@@ -46,8 +47,7 @@ public:
     static void FeedAudio(bool playback, const int16_t* data, int samples);
 
 private:
-    static constexpr int kPageCount = 8;
-    static constexpr int kMainPages = 6;  // the rest lie behind the computer page
+    static constexpr int kPageCount = 13;
     static constexpr int kMaxItems = 8;
 
     struct Task {
@@ -75,7 +75,30 @@ private:
         std::vector<Project> projects;
     };
 
-    enum class Page { kClock, kBoard, kTasks, kProject, kPc, kWifi, kMic, kPcStats };
+    enum class Page {
+        kClock,
+        kBoard,
+        kTasks,
+        kProject,
+        kPc,
+        kSettings,
+        // Behind the computer page.
+        kMic,
+        kPcStats,
+        // Behind the settings page.
+        kVolume,
+        kBrightness,
+        kScreenOff,
+        kQuiet,
+        kWifi,
+    };
+    // Swiping sideways stays inside a group; swiping down leaves it for its parent.
+    struct PageGroup {
+        int first;
+        int count;
+        int parent;  // -1: the main pages
+    };
+    static PageGroup GroupOf(int page);
 
     // Fades and slides one object in or out.
     struct Fader {
@@ -97,6 +120,12 @@ private:
     bool On(Page page) const { return page_ == static_cast<int>(page); }
     void RenderPc();
     void RenderWifi();
+    void RenderSettings();
+    bool TapSetting(int x);
+    // How full the rim is for the setting on screen, negative when it is not a number.
+    float SettingFill() const;
+    // Dark right away, until a touch or the next conversation.
+    void Sleep();
     void ReadWifi();
     void ToggleMic();
     bool MicOn() const {
@@ -118,7 +147,7 @@ private:
     float ReadLevel(bool playback);
     void SetCaption(const std::string& text, bool from_user);
 
-    void OnTap();
+    void OnTap(int x);
     void OnSwipe(int direction);
     void OnStep(int direction);
     void SetQuiet(bool on);
@@ -147,6 +176,10 @@ private:
     lv_obj_t* mic_title_ = nullptr;
     lv_obj_t* mic_line_ = nullptr;
     lv_obj_t* pc_values_[3] = {};
+    lv_obj_t* setting_values_[3] = {};  // volume, brightness, seconds until dark
+    lv_obj_t* setting_unit_ = nullptr;
+    lv_obj_t* quiet_title_ = nullptr;
+    lv_obj_t* quiet_line_ = nullptr;
     lv_obj_t* wifi_title_ = nullptr;
     lv_obj_t* wifi_line_ = nullptr;
     lv_obj_t* setup_code_ = nullptr;
@@ -208,6 +241,12 @@ private:
     float mic_level_ = 0;
     int64_t active_us_ = 0;
     uint8_t lit_brightness_ = 75;
+    int screen_off_s_ = 30;  // 0: never
+    bool talking_ = false;
+    // The conversation started on a dark panel, which goes dark again right after it.
+    bool called_dark_ = false;
+    bool sleep_ = false;
+    int64_t sleep_us_ = 0;
     float level_floor_[2] = {};
     float level_peak_[2] = {};
 
