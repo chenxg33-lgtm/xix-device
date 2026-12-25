@@ -514,7 +514,7 @@ void DeskDisplay::UpdateSession(int64_t now) {
     if (!listening) {
         return;
     }
-    if (app.IsVoiceDetected() && mic_level_ > kSpeechLevel) {
+    if (!thinking_ && app.IsVoiceDetected() && mic_level_ > kSpeechLevel) {
         heard_us_ = now;
     }
     if (now - heard_us_ > (thinking_ ? kAnswerTimeoutUs : kSilenceUs) ||
