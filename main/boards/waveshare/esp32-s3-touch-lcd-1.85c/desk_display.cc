@@ -147,6 +147,32 @@ int JsonInt(const cJSON* object, const char* key) {
     return cJSON_IsNumber(item) ? std::max(0, item->valueint) : 0;
 }
 
+// Diagnostics: where the time of a frame goes. Only touched by the LVGL task.
+int64_t g_diag_refresh_us = 0, g_diag_wait_us = 0;
+int g_diag_refreshes = 0;
+
+void DiagDisplayEvent(lv_event_t* e) {
+    static int64_t refresh_start = 0, wait_start = 0;
+    const int64_t now = esp_timer_get_time();
+    switch (lv_event_get_code(e)) {
+        case LV_EVENT_REFR_START:
+            refresh_start = now;
+            break;
+        case LV_EVENT_REFR_READY:
+            g_diag_refresh_us += now - refresh_start;
+            ++g_diag_refreshes;
+            break;
+        case LV_EVENT_FLUSH_WAIT_START:
+            wait_start = now;
+            break;
+        case LV_EVENT_FLUSH_WAIT_FINISH:
+            g_diag_wait_us += now - wait_start;
+            break;
+        default:
+            break;
+    }
+}
+
 std::string JsonString(const cJSON* object, const char* key) {
     auto item = cJSON_GetObjectItem(object, key);
     return cJSON_IsString(item) ? item->valuestring : "";
@@ -366,6 +392,7 @@ void DeskDisplay::SetupUI() {
         auto pixels = static_cast<uint16_t*>(heap_caps_calloc(width_ * height_, sizeof(uint16_t),
                                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (pixels != nullptr) {
+            lv_display_add_event_cb(display_, DiagDisplayEvent, LV_EVENT_ALL, nullptr);
             canvas_ = lv_canvas_create(root_);
             lv_canvas_set_buffer(canvas_, pixels, width_, height_, LV_COLOR_FORMAT_RGB565);
             lv_obj_set_pos(canvas_, 0, 0);
@@ -482,8 +509,14 @@ void DeskDisplay::Animate() {
     gap_sum += static_cast<int64_t>(dt * 1e6f);
     gap_max = std::max(gap_max, static_cast<int64_t>(dt * 1e6f));
     if (++frames == 50) {
-        ESP_LOGI(TAG, "diag: ui step avg=%d us, frame gap avg=%d max=%d ms, resting=%d",
-                 int(step_us / frames), int(gap_sum / frames / 1000), int(gap_max / 1000), resting);
+        ESP_LOGI(TAG,
+                 "diag: ui step avg=%d us, frame gap avg=%d max=%d ms, resting=%d, "
+                 "refresh avg=%d us, of which waiting for the panel %d us, refreshes=%d",
+                 int(step_us / frames), int(gap_sum / frames / 1000), int(gap_max / 1000), resting,
+                 int(g_diag_refresh_us / std::max(g_diag_refreshes, 1)),
+                 int(g_diag_wait_us / std::max(g_diag_refreshes, 1)), g_diag_refreshes);
+        g_diag_refresh_us = g_diag_wait_us = 0;
+        g_diag_refreshes = 0;
         frames = 0;
         step_us = gap_max = gap_sum = 0;
     }
