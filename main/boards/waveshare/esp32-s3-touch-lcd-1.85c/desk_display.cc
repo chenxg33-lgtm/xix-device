@@ -62,6 +62,10 @@ constexpr int kTapPixels = 25;
 constexpr int64_t kLongPressUs = 700 * 1000;
 // How long a touch lights the panel while "do not disturb" is on.
 constexpr int64_t kQuietLitUs = 5 * 1000 * 1000;
+// A panel this dim looks as if it were off, so it is never lit with less.
+constexpr uint8_t kMinBrightness = 30;
+// People tap again when the first tap seems to do nothing. That must not end the conversation.
+constexpr int64_t kIgnoreCloseUs = 3 * 1000 * 1000;
 constexpr int64_t kWifiConfirmUs = 5 * 1000 * 1000;
 constexpr int kPixelsPerVolumeStep = 3;
 constexpr int kMinVolume = 10;
@@ -450,6 +454,9 @@ void DeskDisplay::SetupUI() {
     // HTTP plus JSON parsing needs a real stack; the UI only sees finished results.
     pc_.Start();
     mic_.Start();
+    if (Settings("display", false).GetInt("brightness", 100) < kMinBrightness) {
+        Board::GetInstance().GetBacklight()->SetBrightness(kMinBrightness, true);
+    }
     // Survives a restart, which may happen at night without anyone noticing.
     quiet_ = Settings("desk", false).GetInt("quiet") != 0;
     Application::GetInstance().IgnoreWakeWord(quiet_);
@@ -637,7 +644,7 @@ bool DeskDisplay::UpdateScreenPower(int64_t now) {
     } else if (!dark && dark_) {
         dark_ = false;
         last_frame_us_ = 0;
-        backlight->SetBrightness(lit_brightness_);
+        backlight->SetBrightness(std::max(lit_brightness_, kMinBrightness));
     }
     if (dark_ && backlight->brightness() == 0) {
         // Wakes up on the clock. Not drawing also leaves the CPU to the wake word engine.
@@ -755,10 +762,10 @@ void DeskDisplay::RenderCaption() {
     if (state == kDeviceStateIdle || !system_text_.empty()) {
         // Nothing: the pages take over.
     } else if (phrases_.empty()) {
-        // The sphere already tells listening from speaking; only name the unusual states.
-        const bool plain = state == kDeviceStateListening || state == kDeviceStateSpeaking ||
-                           state == kDeviceStateConnecting;
-        text = plain ? "" : status_;
+        // The sphere alone did not make clear that it is the user's turn.
+        // Connecting already records, so to the user it is the same as listening.
+        const bool hearing = state == kDeviceStateListening || state == kDeviceStateConnecting;
+        text = hearing ? "在听" : state == kDeviceStateSpeaking ? "" : status_;
     } else {
         const int64_t elapsed = esp_timer_get_time() - caption_start_us_;
         size_t index = 0;
@@ -1159,6 +1166,10 @@ void DeskDisplay::OnTap() {
             return;
         }
         if (quiet_) {
+            return;
+        }
+        if (Application::GetInstance().GetDeviceState() == kDeviceStateListening && !follow_up_ &&
+            esp_timer_get_time() - listen_since_us_ < kIgnoreCloseUs) {
             return;
         }
         if (StepsItems() && ItemCount() > 0) {

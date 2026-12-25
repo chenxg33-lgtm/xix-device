@@ -164,6 +164,7 @@ void CustomWakeWord::Stop() {
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     input_buffer_.clear();
+    lead_in_.clear();
 }
 
 void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
@@ -172,6 +173,25 @@ void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
 
 void CustomWakeWord::FeedMono(const int16_t* data, size_t samples) {
     FeedSamples(data, samples, true);
+}
+
+// True for the first block of speech after a pause.
+bool CustomWakeWord::SpeechStarts(const int16_t* data, int samples) {
+    constexpr int kPauseChunks = 12;  // about 0.4 s
+    int64_t sum = 0;
+    for (int i = 0; i < samples; i++) {
+        sum += std::abs(static_cast<int>(data[i]));
+    }
+    const float level = static_cast<float>(sum) / samples;
+    // Follows the quietest moments, and slowly gives in to lasting noise.
+    noise_level_ += (level - noise_level_) * (level < noise_level_ ? 0.3f : 0.01f);
+    if (level < std::max(noise_level_ * 2.5f, 40.0f)) {
+        quiet_chunks_ = std::min(quiet_chunks_ + 1, kPauseChunks);
+        return false;
+    }
+    const bool starts = quiet_chunks_ >= kPauseChunks;
+    quiet_chunks_ = 0;
+    return starts;
 }
 
 void CustomWakeWord::NormalizeLevel(int16_t* data, int samples) {
@@ -218,7 +238,20 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
         wake_word_audio_cache_.Store(input_buffer_.data(), chunksize);
 #endif
 
+        if (SpeechStarts(input_buffer_.data(), chunksize)) {
+            // Matching works in fixed windows, and a name cut in two by the end of one is missed.
+            // Starting a window where speech starts, a little early, keeps the name whole.
+            ESP_LOGI(TAG, "Speech starts, noise %d", static_cast<int>(noise_level_));
+            multinet_->clean(multinet_model_data_);
+            for (size_t at = 0; at + chunksize <= lead_in_.size(); at += chunksize) {
+                multinet_->detect(multinet_model_data_, lead_in_.data() + at);
+            }
+        }
         NormalizeLevel(input_buffer_.data(), chunksize);
+        lead_in_.insert(lead_in_.end(), input_buffer_.begin(), input_buffer_.begin() + chunksize);
+        if (lead_in_.size() > static_cast<size_t>(kLeadInChunks * chunksize)) {
+            lead_in_.erase(lead_in_.begin(), lead_in_.begin() + chunksize);
+        }
         const int64_t detect_start_us = esp_timer_get_time();
         esp_mn_state_t mn_state = multinet_->detect(multinet_model_data_, input_buffer_.data());
         const int64_t now_us = esp_timer_get_time();
