@@ -29,6 +29,8 @@ from board import Board
 HERE = pathlib.Path(getattr(sys, "_MEIPASS", pathlib.Path(__file__).parent))
 WORD = "艾瑞斯"
 PORT = 18602
+# Without a page the program ends. Browsers let a page in the background ask once a minute only.
+UNWATCHED_SECONDS = 180
 
 
 def default_data():
@@ -52,6 +54,16 @@ class App:
         self.level = 0
         self.training = None  # {"share", "stop"}
         self.offered = None
+        self.unwatched = 0  # seconds since the page last asked
+
+    def second(self):
+        """Called every second; False once the page has been closed for a while.
+
+        Counting instead of comparing times: the computer may have been asleep.
+        """
+        with self.lock:
+            self.unwatched = 0 if self.training else self.unwatched + 1
+            return self.unwatched <= UNWATCHED_SECONDS
 
     # Recording
 
@@ -143,6 +155,7 @@ class App:
 
     def state(self):
         with self.lock:
+            self.unwatched = 0
             return {
                 "word": WORD, "board": self.board.connected, "mic": self.board.mic,
                 "level": self.level, "message": self.message,
@@ -248,7 +261,11 @@ def main():
         print(address, flush=True)
     else:
         webbrowser.open(address)
-    server.serve_forever()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    while app.second():
+        time.sleep(1)
+    app.stop_recording()
+    server.shutdown()
 
 
 if __name__ == "__main__":
