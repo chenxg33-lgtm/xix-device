@@ -1047,7 +1047,7 @@ config CUSTOM_WAKE_WORD_DISPLAY
 
 config CUSTOM_WAKE_WORD_THRESHOLD
     int "Custom Wake Word Threshold (%)"
-    default 5 if USE_DESK_DISPLAY
+    default 8 if USE_DESK_DISPLAY
     default 20
     range 1 99
     depends on USE_CUSTOM_WAKE_WORD
