@@ -40,6 +40,7 @@ esptool --chip esp32s3 --port COMx write-flash --flash-mode dio --flash-freq 80m
 | --- | --- |
 | `Using the wake word of the firmware` / `Using trained wake word N` | 正在用自带的还是自己训练的网络 |
 | `Wake word heard, score … of …` | 唤醒命中，得分和门槛 |
+| `Like the wake word … but too quiet` | 得分够了，但声音没有明显高于背景，不算喊名字；`level` 是声音，`room` 是背景 |
 | `Closest sound in 10 s: … of …` | 10 秒里最像名字的声音得几分，用来看差多少没认出 |
 | `Custom wake word detected … prob=` | 没有网络、退回 MultiNet 时的命中 |
 | `Capturing while connecting` | 已响提示音并开始录音，同时在连服务器 |

@@ -30,6 +30,19 @@ import tune  # noqa: E402
 from board import Board  # noqa: E402
 
 RATE = features.RATE
+LOUDNESS = """
+#include <cstdio>
+#include "audio/wake_words/wake_net.h"
+int main(int, char** arg) {
+    Loudness loudness;
+    int16_t block[WakeNet::kHop];
+    FILE* file = fopen(arg[1], "rb");
+    while (fread(block, sizeof(block), 1, file) == 1) loudness.Feed(block);
+    const auto levels = loudness.Measure();
+    printf("%d %f %f", Loudness::Called(levels), levels.sound, levels.room);
+}
+"""
+
 NATIVE = r"""
 #include "audio/wake_words/wake_net.h"
 #include <cstdio>
@@ -113,6 +126,30 @@ class NetworkTest(unittest.TestCase):
             (self.folder / "bad.xwn").write_bytes(bad)
             self.assertEqual(subprocess.run(
                 [program, self.folder / "bad.xwn", self.folder / "a.raw"]).returncode, 1)
+
+    @unittest.skipUnless(shutil.which("g++"), "needs a C++ compiler")
+    def test_loudness_over_the_room(self):
+        (self.folder / "main.cc").write_text(LOUDNESS)
+        program = self.folder / "loudness"
+        subprocess.run(["g++", "-std=c++20", "-O2", f"-I{ROOT / 'main'}", "-o", program,
+                        self.folder / "main.cc", ROOT / "main/audio/wake_words/wake_net.cc"],
+                       check=True)
+
+        def called(sound):
+            (self.folder / "a.raw").write_bytes(sound.astype("<i2").tobytes())
+            return tuple(map(float, subprocess.run([program, self.folder / "a.raw"], capture_output=True,
+                                        text=True, check=True).stdout.split()))
+
+        room = self.rng.normal(300, 40, 8 * features.RATE)  # the microphone has an offset
+        now, sound, quiet = called(room)
+        self.assertEqual(now, 0)
+        self.assertTrue(38 < quiet < sound < 50)
+        self.assertEqual(called(room[:features.RATE]), (0, 0, 0))
+        # (how loud the room is, how loud the call is, whether it counts)
+        for around, level, counts in ((40, 100, 0), (40, 300, 1), (400, 600, 0), (400, 1200, 1)):
+            sound = self.rng.normal(300, around, 8 * features.RATE)
+            sound[-12000:-5000] += self.rng.normal(0, level, 7000)
+            self.assertEqual(called(sound)[0], counts, (around, level))
 
 
 class SessionTest(unittest.TestCase):

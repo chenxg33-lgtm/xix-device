@@ -183,6 +183,7 @@ void CustomWakeWord::FeedNet() {
 #if CONFIG_SEND_WAKE_WORD_DATA
         wake_word_audio_cache_.Store(&input_buffer_[at], WakeNet::kHop);
 #endif
+        loudness_.Feed(&input_buffer_[at]);
         float score;
         if (!net_.Feed(&input_buffer_[at], &score)) {
             continue;
@@ -196,13 +197,25 @@ void CustomWakeWord::FeedNet() {
             net_best_ = net_steps_ = 0;
         }
         if (score > net_.threshold()) {
-            ESP_LOGI(TAG, "Wake word heard, score %.1f of %.1f", score, net_.threshold());
+            const auto levels = loudness_.Measure();
+            if (!Loudness::Called(levels)) {
+                if (!too_quiet_) {
+                    ESP_LOGI(TAG, "Like the wake word, score %.1f, but too quiet: level %.0f, room %.0f",
+                             score, levels.sound, levels.room);
+                }
+                too_quiet_ = true;
+                continue;
+            }
+            ESP_LOGI(TAG, "Wake word heard, score %.1f of %.1f, level %.0f, room %.0f", score,
+                     net_.threshold(), levels.sound, levels.room);
             running_ = false;
             net_best_ = net_steps_ = 0;
             last_detected_wake_word_ = commands_.empty() ? "" : commands_.back().text;
             if (wake_word_detected_callback_) {
                 wake_word_detected_callback_(last_detected_wake_word_);
             }
+        } else {
+            too_quiet_ = false;
         }
     }
     if (running_) {
