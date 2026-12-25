@@ -30,6 +30,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 PORT = 18600
+LOCAL_PORT = 18601  # for the wake word trainer on this computer, see Relay
 MIC_MAGIC = b"xixmic1\0"
 MIC_BYTES = 640  # 20 ms of 16 kHz 16-bit mono
 CABLE = "CABLE Input"
@@ -259,11 +260,51 @@ class CableOutput:
         self.handle = None
 
 
+class Relay:
+    """Lets the wake word trainer (scripts/wake_word) on this computer talk to the display, which
+    only listens to one program. It hears what the display sends while it keeps saying hello."""
+
+    ALLOWED = (b"xixmdl1 offer ", b"xixmdl2\0", b"xixrec1")
+
+    def __init__(self, port=LOCAL_PORT):
+        self.client, self.heard = None, 0.0
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self.sock.bind(("127.0.0.1", port))
+            self.sock.setblocking(False)
+        except OSError:  # taken; everything else still works
+            self.sock.close()
+            self.sock = None
+
+    def take(self, now):
+        """What the trainer wants to send to the display."""
+        out = []
+        while self.sock:
+            try:
+                data, address = self.sock.recvfrom(2048)
+            except BlockingIOError:
+                break
+            except OSError:  # the trainer was closed
+                continue
+            self.client, self.heard = address, now
+            if data.startswith(self.ALLOWED):
+                out.append(data)
+        return out
+
+    def give(self, data, now):
+        if self.sock and self.client and now - self.heard < 5:
+            try:
+                self.sock.sendto(data, self.client)
+            except OSError:
+                pass
+
+
 class Link:
     """Finds the display by broadcasting from every local address, then talks to it alone."""
 
-    def __init__(self, mic=None):
+    def __init__(self, mic=None, relay=None):
         self.mic = mic
+        self.relay = relay
         self.sockets = {}
         self.display = None  # (socket, address)
         self.heard = 0.0
@@ -295,8 +336,12 @@ class Link:
                     break
                 if data == b"xixdesk1" and address[1] == PORT:
                     self.display, self.heard = (sock, address), now
-                elif self.mic and self.display and address == self.display[1]:
+                elif not self.display or address != self.display[1]:
+                    continue
+                elif self.mic:
                     self.mic.packet(data, now)
+                if self.relay:
+                    self.relay.give(data, now)
 
     def wait(self, seconds):
         """Plays what arrives until it is time to send again."""
@@ -305,9 +350,15 @@ class Link:
             if not self.sockets:
                 time.sleep(left)
                 return
-            select.select(list(self.sockets.values()), [], [], min(left, 0.5))
+            waiting = list(self.sockets.values())
+            if self.relay and self.relay.sock:
+                waiting.append(self.relay.sock)
+            select.select(waiting, [], [], min(left, 0.5))
             now = time.monotonic()
             self.listen(now)
+            for data in self.relay.take(now) if self.relay else ():
+                if self.display:
+                    self.send(data, now)
             if self.mic:
                 self.mic.tick(now)
 
@@ -357,7 +408,7 @@ def run(verbose):
     if not only_instance():
         return
     cable = CableOutput()
-    cpu, gpu, link = Cpu(), Gpu(), Link(MicPlayer(cable))
+    cpu, gpu, link = Cpu(), Gpu(), Link(MicPlayer(cable), Relay())
     gpu.start()
     while True:
         link.wait(INTERVAL)

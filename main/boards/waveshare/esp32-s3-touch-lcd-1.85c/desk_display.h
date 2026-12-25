@@ -47,7 +47,7 @@ public:
     static void FeedAudio(bool playback, const int16_t* data, int samples);
 
 private:
-    static constexpr int kPageCount = 13;
+    static constexpr int kPageCount = 14;
     static constexpr int kMaxItems = 8;
 
     struct Task {
@@ -90,6 +90,7 @@ private:
         kBrightness,
         kScreenOff,
         kQuiet,
+        kWakeWord,
         kWifi,
     };
     // Swiping sideways stays inside a group; swiping down leaves it for its parent.
@@ -121,6 +122,8 @@ private:
     void RenderPc();
     void RenderWifi();
     void RenderSettings();
+    void RenderWakeWord();
+    void TapWakeWord();
     bool TapSetting(int x);
     // How full the rim is for the setting on screen, negative when it is not a number.
     float SettingFill() const;
@@ -180,6 +183,8 @@ private:
     lv_obj_t* setting_unit_ = nullptr;
     lv_obj_t* quiet_title_ = nullptr;
     lv_obj_t* quiet_line_ = nullptr;
+    lv_obj_t* wake_title_ = nullptr;
+    lv_obj_t* wake_line_ = nullptr;
     lv_obj_t* wifi_title_ = nullptr;
     lv_obj_t* wifi_line_ = nullptr;
     lv_obj_t* setup_code_ = nullptr;
@@ -206,6 +211,7 @@ private:
     std::string setup_shown_;  // in the QR code
     // Changing or leaving takes a second tap until this moment.
     int64_t wifi_confirm_until_us_ = 0;
+    int64_t wake_confirm_until_us_ = 0;  // going back to the previous wake word
     int page_ = 0;
     int item_index_ = 0;  // on the to-do and project pages
     int64_t page_changed_us_ = 0;

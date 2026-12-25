@@ -1032,6 +1032,9 @@ endif()
 if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4 OR CONFIG_IDF_TARGET_ESP32S31)
     list(APPEND SOURCES "audio/engines/afe_audio_engine.cc")
     list(APPEND SOURCES "audio/wake_words/custom_wake_word.cc")
+    list(APPEND SOURCES "audio/wake_words/wake_model_store.cc")
+    list(APPEND SOURCES "audio/wake_words/wake_net.cc")
+    set_source_files_properties("audio/wake_words/wake_net.cc" PROPERTIES COMPILE_OPTIONS "-O2")
     list(APPEND SOURCES "audio/wake_words/wake_word_audio_cache.cc")
 else()
     list(APPEND SOURCES "audio/engines/lite_audio_engine.cc")
@@ -1227,8 +1230,11 @@ endif()
 if(IDF_TARGET STREQUAL "esp32s3")
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA esp_driver_usb_serial_jtag)
 endif()
+if(CONFIG_BUILTIN_WAKE_NET)
+    set(WAKE_NET_FILE "boards/${BOARD_DIR}/wake_word.xwn")
+endif()
 idf_component_register(SRCS ${SOURCES}
-                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS}
+                    EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS} ${WAKE_NET_FILE}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
                     WHOLE_ARCHIVE
                     PRIV_REQUIRES

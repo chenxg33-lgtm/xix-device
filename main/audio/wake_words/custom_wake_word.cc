@@ -2,6 +2,7 @@
 #include "audio_service.h"
 #include "system_info.h"
 #include "assets.h"
+#include "wake_model_store.h"
 
 #include <esp_log.h>
 #include <esp_mn_iface.h>
@@ -101,6 +102,13 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
         ParseWakenetModelConfig();
     }
 
+    if (LoadNet()) {
+#if CONFIG_SEND_WAKE_WORD_DATA
+        wake_word_audio_cache_.Initialize(16000 * 2);
+#endif
+        return true;
+    }
+
     if (models_ == nullptr || models_->num == -1) {
         ESP_LOGE(TAG, "Failed to initialize wakenet model");
         return false;
@@ -143,7 +151,7 @@ void CustomWakeWord::OnWakeWordDetected(std::function<void(const std::string& wa
 
 std::vector<std::string> CustomWakeWord::GetWakeWords() const {
     std::vector<std::string> words;
-    if (multinet_model_data_ == nullptr) {
+    if (multinet_model_data_ == nullptr && !net_.loaded()) {
         return words;
     }
     for (const auto& command : commands_) {
@@ -152,6 +160,55 @@ std::vector<std::string> CustomWakeWord::GetWakeWords() const {
         }
     }
     return words;
+}
+
+bool CustomWakeWord::LoadNet() {
+    auto& store = WakeModelStore::GetInstance();
+    net_revision_ = store.revision();
+    auto model = store.Load();
+    // The network points into the model, so the old one goes first.
+    net_ = WakeNet();
+    net_model_ = std::move(model);
+    return !net_model_.empty() && net_.Load(net_model_.data(), net_model_.size());
+}
+
+// Uses up the input in whole frames. The input lock must be held.
+void CustomWakeWord::FeedNet() {
+    if (net_revision_ != WakeModelStore::GetInstance().revision()) {
+        LoadNet();
+    }
+    size_t at = 0;
+    for (; running_ && at + WakeNet::kHop <= input_buffer_.size(); at += WakeNet::kHop) {
+#if CONFIG_SEND_WAKE_WORD_DATA
+        wake_word_audio_cache_.Store(&input_buffer_[at], WakeNet::kHop);
+#endif
+        float score;
+        if (!net_.Feed(&input_buffer_[at], &score)) {
+            continue;
+        }
+        net_best_ = std::max(net_best_, score);
+        if (++net_steps_ >= 250) {  // 10 s
+            // Tells names that were nearly recognized from sounds that were nothing like one.
+            if (net_best_ > 0) {
+                ESP_LOGI(TAG, "Closest sound in 10 s: %.1f of %.1f", net_best_, net_.threshold());
+            }
+            net_best_ = net_steps_ = 0;
+        }
+        if (score > net_.threshold()) {
+            ESP_LOGI(TAG, "Wake word heard, score %.1f of %.1f", score, net_.threshold());
+            running_ = false;
+            net_best_ = net_steps_ = 0;
+            last_detected_wake_word_ = commands_.empty() ? "" : commands_.back().text;
+            if (wake_word_detected_callback_) {
+                wake_word_detected_callback_(last_detected_wake_word_);
+            }
+        }
+    }
+    if (running_) {
+        input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + at);
+    } else {
+        input_buffer_.clear();
+    }
 }
 
 void CustomWakeWord::Start() {
@@ -165,6 +222,7 @@ void CustomWakeWord::Stop() {
     input_buffer_.clear();
     lead_in_.clear();
     window_chunks_ = 0;
+    net_.Reset();
 }
 
 void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
@@ -219,7 +277,7 @@ void CustomWakeWord::NormalizeLevel(int16_t* data, int samples) {
 }
 
 void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono) {
-    if (multinet_model_data_ == nullptr || data == nullptr || samples == 0) {
+    if ((multinet_model_data_ == nullptr && !net_.loaded()) || data == nullptr || samples == 0) {
         return;
     }
 
@@ -238,6 +296,11 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
         input_buffer_.insert(input_buffer_.end(), data, data + samples);
     }
     
+    if (net_.loaded()) {
+        FeedNet();
+        return;
+    }
+
     int chunksize = multinet_->get_samp_chunksize(multinet_model_data_);
     while (input_buffer_.size() >= chunksize) {
 #if CONFIG_SEND_WAKE_WORD_DATA
@@ -294,6 +357,9 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
 }
 
 size_t CustomWakeWord::GetFeedSize() {
+    if (net_.loaded()) {
+        return WakeNet::kHop;
+    }
     if (multinet_model_data_ == nullptr) {
         return 0;
     }

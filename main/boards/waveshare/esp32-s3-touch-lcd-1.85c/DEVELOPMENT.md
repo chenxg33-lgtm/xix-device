@@ -13,6 +13,7 @@ python scripts/build.py waveshare/esp32-s3-touch-lcd-1.85c --name esp32-s3-touch
 之后只改代码时用 `idf.py build`，新增过文件或改过 Kconfig 先跑 `idf.py reconfigure`。
 
 - 先设 `CMAKE_NINJA_FORCE_RESPONSE_FILE=ON` 和 `PYTHONUTF8=1`，否则 Windows 上可能因命令行过长或中文编码失败。
+- 叫醒默认用 `wake_word.xwn`（开关 `BUILTIN_WAKE_NET`），下面两条只在退回 MultiNet 时有用。显示和发给服务端的名字仍取自唤醒词设置的最后一项。
 - 唤醒词和门槛从资源包读取，改了要连资源包（0x800000）一起刷。
 - 默认门槛（`CUSTOM_WAKE_WORD_THRESHOLD`）和窗口（`CUSTOM_WAKE_WORD_DURATION_MS`）在 `main/Kconfig.projbuild`。`sdkconfig` 和 `build/xiaozhi-build.sdkconfig.defaults` 里的旧值会盖过它们，改默认值后要删掉旧行。
 
@@ -37,7 +38,10 @@ esptool --chip esp32s3 --port COMx write-flash --flash-mode dio --flash-freq 80m
 
 | 日志 | 含义 |
 | --- | --- |
-| `Custom wake word detected … prob=` | 唤醒命中和得分，低于门槛的不会打印 |
+| `Using the wake word of the firmware` / `Using trained wake word N` | 正在用自带的还是自己训练的网络 |
+| `Wake word heard, score … of …` | 唤醒命中，得分和门槛 |
+| `Closest sound in 10 s: … of …` | 10 秒里最像名字的声音得几分，用来看差多少没认出 |
+| `Custom wake word detected … prob=` | 没有网络、退回 MultiNet 时的命中 |
 | `Capturing while connecting` | 已响提示音并开始录音，同时在连服务器 |
 | `WebSocket handshake done, cost=` | 连服务器用了多少毫秒，几千就是网络慢 |
 | `Nobody is speaking` | 没人说话，自动结束对话 |
@@ -62,8 +66,14 @@ esptool --chip esp32s3 --port COMx write-flash --flash-mode dio --flash-freq 80m
 | --- | --- |
 | 电脑到板子 | `xixpc1 <CPU> <内存> <显卡>`，每 2 秒，-1 表示取不到 |
 | 电脑到板子 | `xixpc2 <有没有 VB-CABLE，0 或 1> <电脑名>` |
+| 电脑到板子 | `xixrec1`，录名字的窗口开着；板子据此走 Wi-Fi 麦克风，并且不理唤醒词 |
+| 电脑到板子 | `xixmdl1 offer <字节数> <CRC32>`，有新唤醒词；在板子上点了才会取 |
+| 板子到电脑 | `xixmdl1 get <位置>`、`xixmdl1 done`、`xixmdl1 failed` |
+| 电脑到板子 | `xixmdl2\0` + 4 字节位置 + 最多 1024 字节内容 |
 | 板子到电脑 | `xixdesk1`，应答，电脑收到后不再广播 |
 | 板子到电脑 | `xixmic1\0` + 4 字节序号 + 320 个 16 位采样（16 kHz 单声道），都是小端 |
+
+自己训练的唤醒词存在 `assets` 分区最后 128 KB，两个位置轮流写，刷固件和资源包都不会动到。
 
 ## 踩过的坑
 
