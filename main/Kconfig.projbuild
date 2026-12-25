@@ -949,6 +949,7 @@ endchoice
 config USE_DESK_DISPLAY
     bool "Desk companion screens (clock, to-dos, project progress)"
     depends on BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_1_85C
+    select LV_USE_QRCODE
     default n
     help
         Show a clock, to-dos and project progress while idle, and a large

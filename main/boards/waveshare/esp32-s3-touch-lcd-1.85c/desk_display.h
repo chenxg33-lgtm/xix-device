@@ -46,8 +46,8 @@ public:
     static void FeedAudio(bool playback, const int16_t* data, int samples);
 
 private:
-    static constexpr int kPageCount = 7;
-    static constexpr int kMainPages = 5;  // the rest lie behind the computer page
+    static constexpr int kPageCount = 8;
+    static constexpr int kMainPages = 6;  // the rest lie behind the computer page
     static constexpr int kMaxItems = 8;
 
     struct Task {
@@ -75,7 +75,7 @@ private:
         std::vector<Project> projects;
     };
 
-    enum class Page { kClock, kBoard, kTasks, kProject, kPc, kMic, kPcStats };
+    enum class Page { kClock, kBoard, kTasks, kProject, kPc, kWifi, kMic, kPcStats };
 
     // Fades and slides one object in or out.
     struct Fader {
@@ -96,6 +96,9 @@ private:
     void MakeDots();
     bool On(Page page) const { return page_ == static_cast<int>(page); }
     void RenderPc();
+    void RenderWifi();
+    void ReadWifi();
+    bool TapWifi();
     void SetPage(int page, int direction);
     void SetTitle(lv_obj_t* label, const std::string& text);
     int ItemCount() const;
@@ -140,6 +143,11 @@ private:
     lv_obj_t* mic_title_ = nullptr;
     lv_obj_t* mic_line_ = nullptr;
     lv_obj_t* pc_values_[3] = {};
+    lv_obj_t* wifi_title_ = nullptr;
+    lv_obj_t* wifi_line_ = nullptr;
+    lv_obj_t* setup_code_ = nullptr;
+    lv_obj_t* setup_name_ = nullptr;
+    lv_obj_t* setup_line_ = nullptr;
     lv_obj_t* caption_ = nullptr;
     lv_obj_t* notice_ = nullptr;
     lv_obj_t* volume_ = nullptr;
@@ -155,6 +163,12 @@ private:
     int64_t quiet_end_us_ = 0;
     PcLink pc_;
     UsbMic mic_;
+    // The network in use, and the board's own hotspot while a new network is being chosen.
+    std::string wifi_ssid_;
+    std::string setup_ssid_;
+    std::string setup_shown_;  // in the QR code
+    // Changing or leaving takes a second tap until this moment.
+    int64_t wifi_confirm_until_us_ = 0;
     int page_ = 0;
     int item_index_ = 0;  // on the to-do and project pages
     int64_t page_changed_us_ = 0;
@@ -165,6 +179,7 @@ private:
     Fader page_fade_[kPageCount];
     Fader caption_fade_;
     Fader notice_fade_;
+    Fader setup_fade_;
     Fader volume_fade_;
     Fader dots_fade_;
     std::string caption_text_;  // what the caption is showing or fading out
