@@ -11,7 +11,8 @@
             "name": "esp32-s3-touch-lcd-1.85c-desk-v1",
             "sdkconfig_append": [
                 "CONFIG_VERSION_1_0=y",
-                "CONFIG_USE_DESK_DISPLAY=y"
+                "CONFIG_USE_DESK_DISPLAY=y",
+                "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=10"
             ]
         }
     ]
