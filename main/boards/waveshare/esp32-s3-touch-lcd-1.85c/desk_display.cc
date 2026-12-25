@@ -39,6 +39,8 @@ constexpr int kPollSeconds = 30;
 constexpr int64_t kStaleUs = 5LL * 60 * 1000 * 1000;
 constexpr int64_t kReturnToClockUs = 60LL * 1000 * 1000;
 // A conversation closes by itself after this much silence, and the panel goes dark later.
+// Voice detection alone also fires on room noise, so speech must be loud enough too.
+constexpr float kSpeechLevel = 0.5f;
 constexpr int64_t kSilenceUs = 10LL * 1000 * 1000;
 constexpr int64_t kAnswerTimeoutUs = 30LL * 1000 * 1000;
 constexpr int64_t kMaxListenUs = 60LL * 1000 * 1000;
@@ -418,6 +420,7 @@ void DeskDisplay::Animate() {
     } else if (state == kDeviceStateListening && !thinking_) {
         mode = ParticleOrb::Mode::kListening;
         level = ReadLevel(false);
+        mic_level_ = level;
     }
     float fill = -1;
     if (volume_until_us_ != 0) {
@@ -461,12 +464,13 @@ void DeskDisplay::UpdateSession(int64_t now) {
     const bool listening = app.GetDeviceState() == kDeviceStateListening;
     if (listening && !was_listening_) {
         listen_since_us_ = heard_us_ = now;
+        mic_level_ = 0;
     }
     was_listening_ = listening;
     if (!listening) {
         return;
     }
-    if (app.IsVoiceDetected()) {
+    if (app.IsVoiceDetected() && mic_level_ > kSpeechLevel) {
         heard_us_ = now;
     }
     if (now - heard_us_ > (thinking_ ? kAnswerTimeoutUs : kSilenceUs) ||
