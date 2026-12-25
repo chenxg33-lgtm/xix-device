@@ -383,6 +383,7 @@ void DeskDisplay::SetupUI() {
             20, this);
     }
     // HTTP plus JSON parsing needs a real stack; the UI only sees finished results.
+    pc_.Start();
     if (xTaskCreate(FetchTask, "desk_fetch", 6144, this, 2, nullptr) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start the data task");
     }
@@ -684,7 +685,8 @@ void DeskDisplay::RenderCaption() {
 
 void DeskDisplay::RenderPc() {
     const auto stats = pc_.stats();
-    const bool mic = pc_.mic_on();
+    const bool ready = pc_.mic_ready();
+    const bool mic = ready && pc_.mic_on();
     char text[48];
     if (stats.fresh) {
         snprintf(text, sizeof(text), "麦克风%s    CPU %d%%", mic ? "开" : "关", stats.cpu);
@@ -692,9 +694,9 @@ void DeskDisplay::RenderPc() {
         snprintf(text, sizeof(text), "%s", mic ? "麦克风开" : "电脑未连上");
     }
     SetText(pc_line_, text);
-    SetTitle(mic_title_, mic ? "麦克风已开" : "麦克风已关");
+    SetTitle(mic_title_, !ready ? "麦克风" : mic ? "麦克风已开" : "麦克风已关");
     SetColor(mic_title_, mic ? kGreen : kText);
-    SetText(mic_line_, mic ? "点一下关" : "点一下打开");
+    SetText(mic_line_, !ready ? "还没连上电脑" : mic ? "点一下关" : "点一下打开");
     const int values[3] = {stats.cpu, stats.memory, stats.gpu};
     for (int i = 0; i < 3; ++i) {
         // Negative: this computer cannot report it.
@@ -941,7 +943,7 @@ void DeskDisplay::OnTap() {
             return;
         }
         if (idle && On(Page::kMic)) {
-            pc_.SetMic(!pc_.mic_on());
+            pc_.SetMic(pc_.mic_ready() && !pc_.mic_on());
             page_changed_us_ = esp_timer_get_time();
             RenderPc();
             return;
