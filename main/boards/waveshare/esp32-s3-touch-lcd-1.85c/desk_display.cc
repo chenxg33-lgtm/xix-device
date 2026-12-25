@@ -1180,6 +1180,7 @@ void DeskDisplay::OnTap() {
     }
     if (question.empty()) {
         // Starts a conversation when idle, interrupts while the assistant is speaking.
+        ESP_LOGI(TAG, "Tap, state %d", static_cast<int>(app.GetDeviceState()));
         app.ToggleChatState();
     } else {
         // Sent to the server as if it had been said aloud.
