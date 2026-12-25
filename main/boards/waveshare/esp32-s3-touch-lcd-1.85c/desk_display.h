@@ -182,6 +182,8 @@ private:
     int64_t caption_start_us_ = 0;
     bool thinking_ = false;
     bool was_listening_ = false;
+    bool was_speaking_ = false;
+    bool follow_up_ = false;  // listening again after an answer
     int64_t listen_since_us_ = 0;
     int64_t heard_us_ = 0;
     float mic_level_ = 0;

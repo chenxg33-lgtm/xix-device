@@ -44,7 +44,10 @@ constexpr int64_t kReturnToClockUs = 60LL * 1000 * 1000;
 constexpr float kSpeechLevel = 0.5f;
 constexpr int64_t kSilenceUs = 10LL * 1000 * 1000;
 constexpr int64_t kAnswerTimeoutUs = 30LL * 1000 * 1000;
-constexpr int64_t kMaxListenUs = 60LL * 1000 * 1000;
+// Loudness cannot tell the user from people talking nearby, so listening also ends when no words
+// were recognized for this long: after being called, and after an answer.
+constexpr int64_t kMaxListenUs = 30LL * 1000 * 1000;
+constexpr int64_t kMaxFollowUpUs = 15LL * 1000 * 1000;
 constexpr int64_t kScreenOffUs = 30LL * 1000 * 1000;
 constexpr size_t kMaxBody = 8 * 1024;
 
@@ -504,8 +507,10 @@ void DeskDisplay::UpdateSession(int64_t now) {
     if (listening && !was_listening_) {
         listen_since_us_ = heard_us_ = now;
         mic_level_ = 0;
+        follow_up_ = was_speaking_;
     }
     was_listening_ = listening;
+    was_speaking_ = state == kDeviceStateSpeaking;
     if (!listening) {
         return;
     }
@@ -513,7 +518,7 @@ void DeskDisplay::UpdateSession(int64_t now) {
         heard_us_ = now;
     }
     if (now - heard_us_ > (thinking_ ? kAnswerTimeoutUs : kSilenceUs) ||
-        now - listen_since_us_ > kMaxListenUs) {
+        (!thinking_ && now - listen_since_us_ > (follow_up_ ? kMaxFollowUpUs : kMaxListenUs))) {
         ESP_LOGI(TAG, "Nobody is speaking, ending the conversation");
         // The state changes later in the main task; do not toggle again before that.
         listen_since_us_ = heard_us_ = now;
