@@ -436,7 +436,19 @@ void DeskDisplay::Animate() {
     }
     orb_->SetVeil(caption_fade_.want && !resting ? caption_half_height_ : 0);
     orb_->SetTouch(touch_down_, touch_x_, touch_y_);
+    const int64_t step_start = esp_timer_get_time();
     orb_->Step(dt);
+    static int frames = 0;
+    static int64_t step_us = 0, gap_max = 0, gap_sum = 0;
+    step_us += esp_timer_get_time() - step_start;
+    gap_sum += static_cast<int64_t>(dt * 1e6f);
+    gap_max = std::max(gap_max, static_cast<int64_t>(dt * 1e6f));
+    if (++frames == 50) {
+        ESP_LOGI(TAG, "diag: ui step avg=%d us, frame gap avg=%d max=%d ms, resting=%d",
+                 int(step_us / frames), int(gap_sum / frames / 1000), int(gap_max / 1000), resting);
+        frames = 0;
+        step_us = gap_max = gap_sum = 0;
+    }
     orb_->ForEachDirty([this](int x1, int y1, int x2, int y2) {
         const lv_area_t area = {x1, y1, x2, y2};
         lv_obj_invalidate_area(canvas_, &area);
