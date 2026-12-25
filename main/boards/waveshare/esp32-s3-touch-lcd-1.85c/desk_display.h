@@ -3,6 +3,7 @@
 
 #include "display/lcd_display.h"
 #include "particle_orb.h"
+#include "pc_link.h"
 
 #include <driver/i2c_master.h>
 #include <atomic>
@@ -44,7 +45,8 @@ public:
     static void FeedAudio(bool playback, const int16_t* data, int samples);
 
 private:
-    static constexpr int kPageCount = 4;
+    static constexpr int kPageCount = 7;
+    static constexpr int kMainPages = 5;  // the rest lie behind the computer page
     static constexpr int kMaxItems = 8;
 
     struct Task {
@@ -70,7 +72,7 @@ private:
         std::vector<Project> projects;
     };
 
-    enum class Page { kClock, kBoard, kTasks, kProject };
+    enum class Page { kClock, kBoard, kTasks, kProject, kPc, kMic, kPcStats };
 
     // Fades and slides one object in or out.
     struct Fader {
@@ -89,6 +91,8 @@ private:
     lv_obj_t* MakeSmallLabel(lv_obj_t* parent, int y, uint32_t color);
     lv_obj_t* MakeBigNumber(lv_obj_t* parent, int y);
     void MakeDots();
+    bool On(Page page) const { return page_ == static_cast<int>(page); }
+    void RenderPc();
     void SetPage(int page, int direction);
     void SetTitle(lv_obj_t* label, const std::string& text);
     int ItemCount() const;
@@ -128,6 +132,10 @@ private:
     lv_obj_t* project_stage_ = nullptr;
     lv_obj_t* project_name_ = nullptr;
     lv_obj_t* project_line_ = nullptr;
+    lv_obj_t* pc_line_ = nullptr;
+    lv_obj_t* mic_title_ = nullptr;
+    lv_obj_t* mic_line_ = nullptr;
+    lv_obj_t* pc_values_[3] = {};
     lv_obj_t* caption_ = nullptr;
     lv_obj_t* notice_ = nullptr;
     lv_obj_t* volume_ = nullptr;
@@ -137,6 +145,7 @@ private:
     // All fields below are guarded by the display lock.
     std::unique_ptr<ParticleOrb> orb_;
     Data data_;
+    PcLink pc_;
     int page_ = 0;
     int item_index_ = 0;  // on the to-do and project pages
     int64_t page_changed_us_ = 0;

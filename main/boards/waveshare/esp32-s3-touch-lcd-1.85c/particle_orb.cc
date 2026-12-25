@@ -77,9 +77,64 @@ void ParticleOrb::SetRingShares(float waiting, float doing, float stuck) {
     const float total = waiting + doing + stuck;
     shares_on_ = total > 0;
     if (shares_on_) {
+        arcs_ = Arcs::kShares;
         shares_[0] = waiting / total;
         shares_[1] = doing / total;
         shares_[2] = stuck / total;
+    }
+}
+
+void ParticleOrb::SetRingGauges(float a, float b, float c) {
+    // Eases from the last reading; from zero when the page has just been opened.
+    const float target[3] = {a, b, c};
+    for (int i = 0; i < 3; ++i) {
+        const float from = arcs_ == Arcs::kGauges ? shares_[i] : 0.0f;
+        shares_[i] = from + (Clamp01(target[i]) - from) * 0.25f;
+    }
+    arcs_ = Arcs::kGauges;
+    shares_on_ = true;
+}
+
+void ParticleOrb::SetRingMic(bool on) {
+    arcs_ = on ? Arcs::kMicOn : Arcs::kMicOff;
+    shares_on_ = true;
+}
+
+void ParticleOrb::ArcStyle(float fraction, float drift, Color& tint, float& glow) const {
+    static constexpr float kGap = 0.008f;
+    if (arcs_ == Arcs::kMicOff) {
+        tint = {0.55f, 0.58f, 0.64f};
+        glow = 0.30f + 0.05f * drift;
+    } else if (arcs_ == Arcs::kMicOn) {
+        tint = {0.35f, 0.84f, 0.55f};
+        glow = 0.45f + 0.10f * drift +
+               0.75f * level_ * (0.6f + 0.4f * Sin(fraction * 60.0f + time_ * 5.0f));
+    } else if (arcs_ == Arcs::kGauges) {
+        static constexpr Color kTints[3] = {
+            {0.24f, 0.88f, 0.92f}, {0.36f, 0.58f, 1.0f}, {0.70f, 0.51f, 1.0f}};
+        const int index = std::min(2, static_cast<int>(fraction * 3));
+        const float along = (fraction * 3 - index - 3 * kGap) / (1 - 6 * kGap);
+        tint = kTints[index];
+        if (along < 0 || along > 1) {
+            glow = 0;
+        } else {
+            const float lit = Clamp01((shares_[index] - along) * kCount / 3 * 0.25f + 0.5f);
+            glow = 0.14f + 0.70f * lit * (shares_[index] > 0.005f ? 1.0f : 0.0f);
+        }
+    } else {
+        const float first = shares_[0], second = first + shares_[1];
+        tint = {0.94f, 0.69f, 0.29f};
+        if (fraction >= second) {
+            tint = {0.94f, 0.42f, 0.36f};
+        } else if (fraction >= first) {
+            tint = {0.36f, 0.58f, 1.0f};
+        }
+        bool gap = false;
+        for (const float edge : {0.0f, first, second, 1.0f}) {
+            gap |= std::fabs(fraction - edge) < kGap;
+        }
+        const bool whole = first > 0.99f || shares_[1] > 0.99f || shares_[2] > 0.99f;
+        glow = gap && !whole ? 0.0f : 0.62f + 0.12f * drift;
     }
 }
 
@@ -357,21 +412,10 @@ void ParticleOrb::Step(float dt) {
         const float free_glow = 0.20f + 0.60f * wave * wave + 0.10f * drift;
         const float lit = Clamp01((fill_ - fraction) * kCount * 0.25f + 0.5f);
         float ring_glow = free_glow * (1.0f - fill_mix_) + (0.12f + 1.0f * lit) * fill_mix_;
-        // Shares: three arcs with small dark gaps between them.
-        Color share_tint = {0.94f, 0.69f, 0.29f};
+        Color share_tint = {0, 0, 0};
         if (shares_mix_ > 0.01f) {
-            const float first = shares_[0], second = first + shares_[1];
-            if (fraction >= second) {
-                share_tint = {0.94f, 0.42f, 0.36f};
-            } else if (fraction >= first) {
-                share_tint = {0.36f, 0.58f, 1.0f};
-            }
-            bool gap = false;
-            for (const float edge : {0.0f, first, second, 1.0f}) {
-                gap |= std::fabs(fraction - edge) < 0.008f;
-            }
-            const bool whole = first > 0.99f || shares_[1] > 0.99f || shares_[2] > 0.99f;
-            const float share_glow = gap && !whole ? 0.0f : 0.62f + 0.12f * drift;
+            float share_glow = 0;
+            ArcStyle(fraction, drift, share_tint, share_glow);
             ring_glow += (share_glow - ring_glow) * shares_mix_;
         }
         const float sphere_glow =
