@@ -14,11 +14,14 @@
 //
 // The stock widgets stay alive underneath (the base class keeps updating them); this class
 // covers them with one particle scene and at most a few words:
-//   idle    -> clock, to-dos or one project, with the particles resting on the rim
-//   talking -> a particle sphere driven by the voice, plus a two-line caption
+//   idle    -> clock, overview, one to-do or one project, with the particles on the rim
+//   talking -> a particle sphere driven by the voice, with the words centred on top of it
 //
-// Touch: tap talks, interrupts or asks about the touched item; swiping sideways changes the
-// page, swiping up or down changes the volume, and a long press ends the conversation.
+// Every text fades and slides in and out, and the scene darkens behind it while it shows.
+//
+// Touch: tap talks, interrupts or asks about the item on screen; swiping sideways changes the
+// page; swiping up or down steps through to-dos or projects, and changes the volume elsewhere;
+// a long press ends the conversation.
 class DeskDisplay : public SpiLcdDisplay {
 public:
     DeskDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel, int width,
@@ -41,8 +44,8 @@ public:
     static void FeedAudio(bool playback, const int16_t* data, int samples);
 
 private:
-    static constexpr int kPageCount = 3;
-    static constexpr int kTaskRows = 3;
+    static constexpr int kPageCount = 4;
+    static constexpr int kMaxItems = 8;
 
     struct Task {
         std::string title;
@@ -67,10 +70,28 @@ private:
         std::vector<Project> projects;
     };
 
-    enum class Page { kClock, kTasks, kProject };
+    enum class Page { kClock, kBoard, kTasks, kProject };
+
+    // Fades and slides one object in or out.
+    struct Fader {
+        lv_obj_t* obj = nullptr;
+        bool want = false;
+        float shown = 0;  // 0 hidden, 1 fully shown
+        int from_x = 0, from_y = 14;
+
+        bool moving() const { return shown != (want ? 1.0f : 0.0f); }
+        void Step(float dt);
+    };
 
     lv_obj_t* MakeLayer(lv_obj_t* parent, bool opaque);
     lv_obj_t* MakeLabel(lv_obj_t* parent, int width, int height, int y, uint32_t color);
+    lv_obj_t* MakeSmallLabel(lv_obj_t* parent, int y, uint32_t color);
+    lv_obj_t* MakeBigNumber(lv_obj_t* parent, int y);
+    void MakeDots();
+    void SetPage(int page, int direction);
+    void SetTitle(lv_obj_t* label, const std::string& text);
+    int ItemCount() const;
+    bool StepsItems() const;
     void BuildPages();
     void Refresh();
     void RenderClock();
@@ -80,8 +101,9 @@ private:
     float ReadLevel(bool playback);
     void SetCaption(const std::string& text, bool from_user);
 
-    void OnTap(int y);
+    void OnTap();
     void OnSwipe(int direction);
+    void OnStep(int direction);
     void OnLongPress();
     void OnVolumeDrag(int volume, bool done);
 
@@ -93,31 +115,49 @@ private:
 
     lv_obj_t* root_ = nullptr;
     lv_obj_t* canvas_ = nullptr;
-    lv_obj_t* pages_[kPageCount] = {};
     lv_obj_t* clock_ = nullptr;
     lv_obj_t* clock_line_ = nullptr;
-    lv_obj_t* task_dots_[kTaskRows] = {};
-    lv_obj_t* task_rows_[kTaskRows] = {};
-    lv_obj_t* tasks_empty_ = nullptr;
+    lv_obj_t* board_count_ = nullptr;
+    lv_obj_t* board_label_ = nullptr;
+    lv_obj_t* board_line_ = nullptr;
+    lv_obj_t* task_state_ = nullptr;
+    lv_obj_t* task_title_ = nullptr;
+    lv_obj_t* project_stage_ = nullptr;
     lv_obj_t* project_name_ = nullptr;
     lv_obj_t* project_line_ = nullptr;
     lv_obj_t* caption_ = nullptr;
     lv_obj_t* notice_ = nullptr;
     lv_obj_t* volume_ = nullptr;
+    lv_obj_t* page_dots_[kPageCount] = {};
+    lv_obj_t* item_dots_[kMaxItems] = {};
 
     // All fields below are guarded by the display lock.
     std::unique_ptr<ParticleOrb> orb_;
     Data data_;
     int page_ = 0;
-    int project_index_ = 0;
+    int item_index_ = 0;  // on the to-do and project pages
     int64_t page_changed_us_ = 0;
     int64_t last_ok_us_ = 0;
     int64_t last_frame_us_ = 0;
     int64_t volume_until_us_ = 0;
     int volume_value_ = 0;
+    Fader page_fade_[kPageCount];
+    Fader caption_fade_;
+    Fader notice_fade_;
+    Fader volume_fade_;
+    Fader dots_fade_;
+    std::string caption_text_;  // what the caption is showing or fading out
+    uint32_t caption_color_ = 0;
+    int caption_half_height_ = 0;
     std::string status_;
     std::string system_text_;
-    std::vector<std::string> caption_parts_;
+    struct Phrase {
+        std::string text;
+        int64_t end_us;  // relative to caption_start_us_
+    };
+    static std::vector<Phrase> SplitPhrases(const std::string& text);
+    std::vector<Phrase> phrases_;
+    bool caption_from_user_ = false;
     int64_t caption_start_us_ = 0;
     bool thinking_ = false;
     bool end_requested_ = false;

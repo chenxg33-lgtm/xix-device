@@ -73,6 +73,16 @@ void ParticleOrb::SetTouch(bool down, int x, int y) {
     }
 }
 
+void ParticleOrb::SetRingShares(float waiting, float doing, float stuck) {
+    const float total = waiting + doing + stuck;
+    shares_on_ = total > 0;
+    if (shares_on_) {
+        shares_[0] = waiting / total;
+        shares_[1] = doing / total;
+        shares_[2] = stuck / total;
+    }
+}
+
 void ParticleOrb::DrawGlow(float cx, float cy, float radius, const Color& color, float strength) {
     if (strength <= 0.01f) {
         return;
@@ -135,6 +145,11 @@ void ParticleOrb::Step(float dt) {
     if (fill_target_ >= 0) {
         fill_ = Approach(std::max(0.0f, fill_), fill_target_, 6.0f, dt);
     }
+    shares_mix_ = Approach(shares_mix_, shares_on_ ? 1.0f : 0.0f, 6.0f, dt);
+    veil_ = Approach(veil_, veil_target_ > 0 ? 1.0f : 0.0f, veil_target_ > 0 ? 9.0f : 4.0f, dt);
+    if (veil_target_ > 0) {
+        veil_height_ = Approach(veil_height_, veil_target_, 8.0f, dt);
+    }
     push_ = Approach(push_, touch_down_ ? 1.0f : 0.0f, touch_down_ ? 18.0f : 6.0f, dt);
 
     Color palette[3] = {{0.30f, 0.62f, 1.0f}, {0.42f, 0.42f, 1.0f}, {0.30f, 0.50f, 1.0f}};
@@ -160,29 +175,32 @@ void ParticleOrb::Step(float dt) {
     }
     spin_ += dt * (spin + level_ * 1.6f);
     // A filled ring must stay put so that the lit arc is readable.
-    ring_spin_ += dt * 0.05f * (1.0f - fill_mix_);
+    ring_spin_ += dt * 0.05f * (1.0f - std::max(fill_mix_, shares_mix_));
 
     std::memset(pixels_, 0, static_cast<size_t>(size_) * size_ * sizeof(uint16_t));
 
     const float scale = size_ / 360.0f;
     const float center = size_ * 0.5f;
-    const float orb_y = center - 32.0f * scale * gather_;
+    const float orb_y = center;
     const float breathe = std::sin(time_ * 1.6f) * 0.03f;
     const float pulse = mode_ == Mode::kThinking ? 0.80f + 0.05f * std::sin(time_ * 6.0f) : 1.0f;
-    const float orb_radius = 86.0f * scale * (pulse + breathe + level_ * 0.26f);
+    const float orb_radius = 114.0f * scale * (pulse + breathe + level_ * 0.20f);
     // Three drifting lights inside the sphere; they spread and brighten with the voice.
     for (int i = 0; i < 3; ++i) {
         const float a = time_ * (0.9f + 0.25f * i) * (i == 1 ? -1.0f : 1.0f) + i * 2.1f;
         const float reach = orb_radius * (0.30f + 0.22f * level_);
         DrawGlow(center + Sin(a + kPi / 2) * reach, orb_y + Sin(a * 1.3f) * reach * 0.8f,
                  orb_radius * (0.86f + 0.12f * Sin(time_ * 1.9f + i * 2.0f)), palette_[i],
-                 gather_ * gather_ * (0.36f + 0.50f * level_));
+                 gather_ * gather_ * (0.32f + 0.42f * level_) * (1.0f - 0.50f * veil_));
     }
 
     const float sin_spin = std::sin(spin_), cos_spin = std::cos(spin_);
     const float tilt = 0.45f + 0.2f * std::sin(time_ * 0.4f);
     const float sin_tilt = std::sin(tilt), cos_tilt = std::cos(tilt);
-    const float wobble = 0.05f + 0.34f * level_;
+    const float wobble = 0.05f + 0.26f * level_;
+    // The veil is applied per particle, far cheaper than blending a layer over the panel.
+    const float veil_x = 1.0f / (138.0f * scale);
+    const float veil_y = 1.0f / ((veil_height_ + 36.0f) * scale);
     const float push_radius = 62.0f * scale;
 
     for (int i = 0; i < kCount; ++i) {
@@ -235,10 +253,32 @@ void ParticleOrb::Step(float dt) {
         const float wave = 0.5f + 0.5f * Sin(angle * 2.0f - time_ * 0.7f);
         const float free_glow = 0.20f + 0.60f * wave * wave + 0.10f * drift;
         const float lit = Clamp01((fill_ - fraction) * kCount * 0.25f + 0.5f);
-        const float ring_glow = free_glow * (1.0f - fill_mix_) + (0.12f + 1.0f * lit) * fill_mix_;
+        float ring_glow = free_glow * (1.0f - fill_mix_) + (0.12f + 1.0f * lit) * fill_mix_;
+        // Shares: three arcs with small dark gaps between them.
+        Color share_tint = {0.94f, 0.69f, 0.29f};
+        if (shares_mix_ > 0.01f) {
+            const float first = shares_[0], second = first + shares_[1];
+            if (fraction >= second) {
+                share_tint = {0.94f, 0.42f, 0.36f};
+            } else if (fraction >= first) {
+                share_tint = {0.36f, 0.58f, 1.0f};
+            }
+            bool gap = false;
+            for (const float edge : {0.0f, first, second, 1.0f}) {
+                gap |= std::fabs(fraction - edge) < 0.008f;
+            }
+            const bool whole = first > 0.99f || shares_[1] > 0.99f || shares_[2] > 0.99f;
+            const float share_glow = gap && !whole ? 0.0f : 0.62f + 0.12f * drift;
+            ring_glow += (share_glow - ring_glow) * shares_mix_;
+        }
         const float sphere_glow =
             (0.22f + 0.95f * depth * depth) * (0.75f + 0.45f * level_) * (1.0f + 0.35f * p.jitter);
-        const float strength = ring_glow + (sphere_glow - ring_glow) * ease;
+        float strength = ring_glow + (sphere_glow - ring_glow) * ease;
+        if (veil_ > 0.01f) {
+            const float vx = (x - center) * veil_x, vy = (y - center) * veil_y;
+            const float inside = Clamp01(1.0f - vx * vx - vy * vy);
+            strength *= 1.0f - 0.88f * veil_ * inside * (2.0f - inside);
+        }
 
         const float sphere_size = 1.6f + 1.9f * depth + 1.0f * level_ * depth;
         const float ring_size = 2.5f + 1.0f * p.jitter;
@@ -248,6 +288,7 @@ void ParticleOrb::Step(float dt) {
         const float hue = Clamp01(0.5f + 0.5f * y2 + 0.25f * ripple);
         const Color tint = hue < 0.5f ? Mix(palette_[0], palette_[2], hue * 2.0f)
                                       : Mix(palette_[2], palette_[1], hue * 2.0f - 1.0f);
-        DrawParticle(x, y, size, Mix(tint, {1.0f, 1.0f, 1.0f}, 0.35f * depth * ease), strength);
+        const Color body = Mix(tint, {1.0f, 1.0f, 1.0f}, 0.35f * depth * ease);
+        DrawParticle(x, y, size, Mix(body, share_tint, shares_mix_ * (1.0f - ease)), strength);
     }
 }

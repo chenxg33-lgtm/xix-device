@@ -20,6 +20,11 @@ public:
     void SetLevel(float level) { level_target_ = level; }
     // Lights the ring clockwise from the top up to this fraction. Negative: free-running ring.
     void SetRingFill(float fill) { fill_target_ = fill; }
+    // Splits the lit ring into needs-you, in-progress and stuck shares. All zero: off.
+    void SetRingShares(float waiting, float doing, float stuck);
+    // Dims the middle of the scene so that text on top stays readable: half height of the text
+    // block in pixels, 0 to lift the veil.
+    void SetVeil(float half_height) { veil_target_ = half_height; }
     // Particles make way for the finger.
     void SetTouch(bool down, int x, int y);
 
@@ -62,6 +67,12 @@ private:
     float fill_ = -1;
     float fill_target_ = -1;
     float fill_mix_ = 0;
+    float shares_[3] = {};
+    float shares_mix_ = 0;
+    bool shares_on_ = false;
+    float veil_ = 0;
+    float veil_height_ = 40;
+    float veil_target_ = 0;
     float push_ = 0;
     bool touch_down_ = false;
     float touch_x_ = 0;
