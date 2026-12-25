@@ -165,6 +165,7 @@ void CustomWakeWord::Stop() {
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     input_buffer_.clear();
     lead_in_.clear();
+    window_chunks_ = 0;
 }
 
 void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
@@ -185,13 +186,21 @@ bool CustomWakeWord::SpeechStarts(const int16_t* data, int samples) {
     const float level = static_cast<float>(sum) / samples;
     // Follows the quietest moments, and slowly gives in to lasting noise.
     noise_level_ += (level - noise_level_) * (level < noise_level_ ? 0.3f : 0.01f);
-    if (level < std::max(noise_level_ * 2.5f, 40.0f)) {
+    if (level < std::max(noise_level_ * 3.0f, 120.0f)) {
         quiet_chunks_ = std::min(quiet_chunks_ + 1, kPauseChunks);
         return false;
     }
     const bool starts = quiet_chunks_ >= kPauseChunks;
     quiet_chunks_ = 0;
-    return starts;
+    if (!starts) {
+        return false;
+    }
+    // A match comes up to 3 s after the name. Small noises must not throw it away before that:
+    // the current window still has room for a name that started in its first half.
+    const bool room = window_chunks_ < kKeepWindowChunks;
+    const bool pending = chunks_since_start_ < kNameChunks;
+    chunks_since_start_ = 0;
+    return !room && !pending;
 }
 
 void CustomWakeWord::NormalizeLevel(int16_t* data, int samples) {
@@ -242,11 +251,14 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
             // Matching works in fixed windows, and a name cut in two by the end of one is missed.
             // Starting a window where speech starts, a little early, keeps the name whole.
             ESP_LOGI(TAG, "Speech starts, noise %d", static_cast<int>(noise_level_));
+            window_chunks_ = 0;
             multinet_->clean(multinet_model_data_);
             for (size_t at = 0; at + chunksize <= lead_in_.size(); at += chunksize) {
                 multinet_->detect(multinet_model_data_, lead_in_.data() + at);
             }
         }
+        ++window_chunks_;
+        ++chunks_since_start_;
         NormalizeLevel(input_buffer_.data(), chunksize);
         lead_in_.insert(lead_in_.end(), input_buffer_.begin(), input_buffer_.begin() + chunksize);
         if (lead_in_.size() > static_cast<size_t>(kLeadInChunks * chunksize)) {
@@ -286,6 +298,7 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
             }
             multinet_->clean(multinet_model_data_);
             window_peak_ = 0;
+            window_chunks_ = 0;
         } else if (mn_state == ESP_MN_STATE_TIMEOUT) {
             // Tells "did not hear" from "heard but did not match" when tuning the threshold.
             if (window_peak_ >= 800) {
@@ -295,6 +308,7 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
             }
             window_peak_ = 0;
             multinet_->clean(multinet_model_data_);
+            window_chunks_ = 0;
         }
         
         if (!running_) {
