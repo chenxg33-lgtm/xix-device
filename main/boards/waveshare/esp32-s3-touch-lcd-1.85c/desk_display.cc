@@ -43,6 +43,7 @@ constexpr int kSwipePixels = 50;
 constexpr int kTapPixels = 25;
 constexpr int64_t kLongPressUs = 700 * 1000;
 constexpr int kPixelsPerVolumeStep = 3;
+constexpr int kMinVolume = 10;
 
 constexpr int kTaskTop = 98;
 constexpr int kTaskPitch = 56;
@@ -670,7 +671,7 @@ void DeskDisplay::TouchTask(void* arg) {
         }
         if (gesture == Gesture::kVolume) {
             // Never drag down to silence: a muted assistant looks broken.
-            volume = std::clamp(start_volume + (start_y - y) / kPixelsPerVolumeStep, 10, 100);
+            volume = std::clamp(start_volume + (start_y - y) / kPixelsPerVolumeStep, kMinVolume, 100);
             self->OnVolumeDrag(volume, false);
         }
         DisplayLockGuard lock(self);
@@ -688,6 +689,8 @@ bool DeskDisplay::Parse(const std::string& body, Data& out) {
     out.waiting = JsonInt(root.get(), "waiting");
     out.doing = JsonInt(root.get(), "doing");
     out.stuck = JsonInt(root.get(), "stuck");
+    out.volume = JsonInt(root.get(), "volume");
+    out.volume_rev = JsonInt(root.get(), "volume_rev");
     out.next = JsonString(root.get(), "next");
     const cJSON* item = nullptr;
     cJSON_ArrayForEach (item, cJSON_GetObjectItem(root.get(), "tasks")) {
@@ -710,6 +713,19 @@ bool DeskDisplay::Parse(const std::string& body, Data& out) {
     }
     out.valid = true;
     return true;
+}
+
+void DeskDisplay::ApplyVolume(const Data& data) {
+    if (data.volume_rev <= 0 || data.volume < kMinVolume || data.volume > 100) {
+        return;
+    }
+    // Applied once per change on the Iris devices page, so that it never undoes a later drag.
+    Settings settings("desk", true);
+    if (settings.GetInt("volume_rev") == data.volume_rev) {
+        return;
+    }
+    Board::GetInstance().GetAudioCodec()->SetOutputVolume(data.volume);
+    settings.SetInt("volume_rev", data.volume_rev);
 }
 
 bool DeskDisplay::Fetch() {
@@ -743,6 +759,7 @@ bool DeskDisplay::Fetch() {
     http->SetHeader("Authorization", token);
     http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
     http->SetHeader("Client-Id", board.GetUuid());
+    http->SetHeader("X-Volume", std::to_string(board.GetAudioCodec()->output_volume()));
     if (!http->Open("GET", url)) {
         return false;
     }
@@ -759,6 +776,7 @@ bool DeskDisplay::Fetch() {
         ESP_LOGW(TAG, "Desk data is malformed");
         return false;
     }
+    ApplyVolume(fresh);
     DisplayLockGuard lock(this);
     data_ = std::move(fresh);
     last_ok_us_ = esp_timer_get_time();

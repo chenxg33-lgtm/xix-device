@@ -60,6 +60,8 @@ private:
         int waiting = 0;
         int doing = 0;
         int stuck = 0;
+        int volume = 0;
+        int volume_rev = 0;
         std::string next;
         std::vector<Task> tasks;
         std::vector<Project> projects;
@@ -87,6 +89,7 @@ private:
     static void TouchTask(void* arg);
     bool Fetch();
     static bool Parse(const std::string& body, Data& out);
+    static void ApplyVolume(const Data& data);
 
     lv_obj_t* root_ = nullptr;
     lv_obj_t* canvas_ = nullptr;
