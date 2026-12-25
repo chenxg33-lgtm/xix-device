@@ -37,6 +37,8 @@ constexpr int64_t kReturnToClockUs = 60LL * 1000 * 1000;
 constexpr size_t kMaxBody = 8 * 1024;
 
 constexpr uint8_t kTouchAddress = 0x15;  // CST816
+constexpr gpio_num_t kTouchSda = GPIO_NUM_1;
+constexpr gpio_num_t kTouchScl = GPIO_NUM_3;
 constexpr int kSwipePixels = 50;
 constexpr int kTapPixels = 25;
 constexpr int64_t kLongPressUs = 700 * 1000;
@@ -566,8 +568,25 @@ void DeskDisplay::OnVolumeDrag(int volume, bool done) {
 
 void DeskDisplay::StartTouch(i2c_master_bus_handle_t bus) {
     if (i2c_master_probe(bus, kTouchAddress, 100) != ESP_OK) {
-        ESP_LOGW(TAG, "No touch controller at 0x%02x; use the BOOT button", kTouchAddress);
-        return;
+        // V1 boards wire the touch controller to its own pins instead of the shared bus.
+        i2c_master_bus_config_t bus_config = {};
+        bus_config.i2c_port = I2C_NUM_1;
+        bus_config.sda_io_num = kTouchSda;
+        bus_config.scl_io_num = kTouchScl;
+        bus_config.clk_source = I2C_CLK_SRC_DEFAULT;
+        bus_config.glitch_ignore_cnt = 7;
+        bus_config.flags.enable_internal_pullup = true;
+        i2c_master_bus_handle_t touch_bus = nullptr;
+        if (i2c_new_master_bus(&bus_config, &touch_bus) != ESP_OK) {
+            ESP_LOGW(TAG, "Could not open the touch bus; use the BOOT button");
+            return;
+        }
+        if (i2c_master_probe(touch_bus, kTouchAddress, 100) != ESP_OK) {
+            i2c_del_master_bus(touch_bus);
+            ESP_LOGW(TAG, "No touch controller at 0x%02x; use the BOOT button", kTouchAddress);
+            return;
+        }
+        bus = touch_bus;
     }
     i2c_device_config_t config = {};
     config.dev_addr_length = I2C_ADDR_BIT_LEN_7;
